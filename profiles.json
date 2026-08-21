@@ -1,0 +1,311 @@
+{
+  "profiles": [
+    {
+      "id": "8da29d37ce",
+      "name": "Default",
+      "widgets": [
+        {
+          "key": "aws",
+          "label": "Apparent Wind Speed",
+          "type": "metric",
+          "unit": "m/s",
+          "enabled": false
+        },
+        {
+          "key": "awa",
+          "label": "Apparent Wind Angle",
+          "type": "metric",
+          "unit": "deg",
+          "enabled": false
+        },
+        {
+          "key": "tws",
+          "label": "True Wind Speed",
+          "type": "metric",
+          "unit": "m/s",
+          "enabled": false
+        },
+        {
+          "key": "twa",
+          "label": "True Wind Angle",
+          "type": "metric",
+          "unit": "deg",
+          "enabled": false
+        },
+        {
+          "key": "bsp",
+          "label": "Boat Speed",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "sog",
+          "label": "Speed Over Ground",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "polar_percent",
+          "label": "Polar %",
+          "type": "metric",
+          "unit": "%",
+          "enabled": true
+        },
+        {
+          "key": "target_speed_kn",
+          "label": "Target Speed",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": true
+        },
+        {
+          "key": "target_twa_deg",
+          "label": "Target TWA",
+          "type": "metric",
+          "unit": "deg",
+          "enabled": true
+        },
+        {
+          "key": "actual_vmg_kn",
+          "label": "Actual VMG",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "target_vmg_kn",
+          "label": "Target VMG",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "trend_speed",
+          "label": "Speed Trend",
+          "type": "trend",
+          "enabled": false
+        },
+        {
+          "key": "trend_polar",
+          "label": "Polar Trend",
+          "type": "trend",
+          "enabled": false
+        },
+        {
+          "key": "frames_seen",
+          "label": "Frame Health",
+          "type": "text",
+          "enabled": false
+        }
+      ],
+      "created_at": "2026-08-21T18:43:34.579623+00:00",
+      "updated_at": "2026-08-21T19:14:35.332136+00:00",
+      "phone_rows": [
+        "target_speed_kn",
+        "polar_percent",
+        "target_twa_deg"
+      ]
+    },
+    {
+      "id": "e0109ece52",
+      "name": "Default",
+      "widgets": [
+        {
+          "key": "aws",
+          "label": "Apparent Wind Speed",
+          "type": "metric",
+          "unit": "m/s",
+          "enabled": false
+        },
+        {
+          "key": "awa",
+          "label": "Apparent Wind Angle",
+          "type": "metric",
+          "unit": "deg",
+          "enabled": false
+        },
+        {
+          "key": "tws",
+          "label": "True Wind Speed",
+          "type": "metric",
+          "unit": "m/s",
+          "enabled": false
+        },
+        {
+          "key": "twa",
+          "label": "True Wind Angle",
+          "type": "metric",
+          "unit": "deg",
+          "enabled": false
+        },
+        {
+          "key": "bsp",
+          "label": "Boat Speed",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "sog",
+          "label": "Speed Over Ground",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "polar_percent",
+          "label": "Polar %",
+          "type": "metric",
+          "unit": "%",
+          "enabled": true
+        },
+        {
+          "key": "target_speed_kn",
+          "label": "Target Speed",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": true
+        },
+        {
+          "key": "target_twa_deg",
+          "label": "Target TWA",
+          "type": "metric",
+          "unit": "deg",
+          "enabled": true
+        },
+        {
+          "key": "actual_vmg_kn",
+          "label": "Actual VMG",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "target_vmg_kn",
+          "label": "Target VMG",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "trend_speed",
+          "label": "Speed Trend",
+          "type": "trend",
+          "enabled": false
+        },
+        {
+          "key": "trend_polar",
+          "label": "Polar Trend",
+          "type": "trend",
+          "enabled": false
+        },
+        {
+          "key": "frames_seen",
+          "label": "Frame Health",
+          "type": "text",
+          "enabled": false
+        },
+        {
+          "key": "aws_kn",
+          "label": "Apparent Wind Speed",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "tws_kn",
+          "label": "True Wind Speed",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "selected_speed_kn",
+          "label": "Selected Speed",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": false
+        },
+        {
+          "key": "cog",
+          "label": "Course Over Ground",
+          "type": "metric",
+          "unit": "deg",
+          "enabled": false
+        },
+        {
+          "key": "dep",
+          "label": "Depth",
+          "type": "metric",
+          "unit": "m",
+          "enabled": false
+        },
+        {
+          "key": "lat",
+          "label": "Latitude",
+          "type": "metric",
+          "unit": "deg",
+          "enabled": false
+        },
+        {
+          "key": "lon",
+          "label": "Longitude",
+          "type": "metric",
+          "unit": "deg",
+          "enabled": false
+        },
+        {
+          "key": "lat_raw",
+          "label": "Latitude Raw",
+          "type": "metric",
+          "unit": "",
+          "enabled": false
+        },
+        {
+          "key": "lon_raw",
+          "label": "Longitude Raw",
+          "type": "metric",
+          "unit": "",
+          "enabled": false
+        },
+        {
+          "key": "gps_time",
+          "label": "GPS Time",
+          "type": "metric",
+          "unit": "",
+          "enabled": false
+        },
+        {
+          "key": "tbs_kn",
+          "label": "TBS",
+          "type": "metric",
+          "unit": "kn",
+          "enabled": true
+        },
+        {
+          "key": "mode",
+          "label": "Polar Mode",
+          "type": "metric",
+          "unit": "",
+          "enabled": false
+        },
+        {
+          "key": "speed_source",
+          "label": "Speed Source",
+          "type": "metric",
+          "unit": "",
+          "enabled": false
+        }
+      ],
+      "phone_rows": [
+        "tbs_kn",
+        "polar_percent",
+        "target_twa_deg"
+      ],
+      "created_at": "2026-08-21T19:15:08.022421+00:00",
+      "updated_at": "2026-08-21T20:09:32.629794+00:00"
+    }
+  ]
+}

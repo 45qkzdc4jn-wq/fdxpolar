@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FDX Polar Live Dashboard</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/web/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>FDX Polar Live</h1>
+        <p id="connection">Connecting...</p>
+      </div>
+      <div class="topbar-controls">
+        <label>
+          Speed source
+          <select id="speedSource">
+            <option value="bsp">BSP</option>
+            <option value="sog">SOG</option>
+          </select>
+        </label>
+        <label>
+          Refresh Hz
+          <input id="updateRate" type="number" min="0.2" max="10" step="0.1" value="1.0" />
+        </label>
+        <button id="applyRuntime">Apply Runtime</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="panel profile-panel">
+        <h2>View Profiles</h2>
+        <div class="row">
+          <select id="profileSelect"></select>
+          <button id="loadProfile">Load</button>
+          <button id="newProfile">New</button>
+          <button id="saveProfile">Save</button>
+          <button id="deleteProfile" class="danger">Delete</button>
+        </div>
+        <label>
+          Profile name
+          <input id="profileName" type="text" placeholder="e.g. Racing" />
+        </label>
+      </section>
+
+      <section class="panel config-panel">
+        <h2>Widget Configuration</h2>
+        <p>Toggle and reorder widgets to decide exactly what appears on screen.</p>
+        <div id="widgetConfig"></div>
+        <h2>iPhone 3-Row Layout</h2>
+        <p>Select one widget for each portrait row.</p>
+        <div class="row-selectors">
+          <label>
+            Row 1
+            <select id="phoneRow1"></select>
+          </label>
+          <label>
+            Row 2
+            <select id="phoneRow2"></select>
+          </label>
+          <label>
+            Row 3
+            <select id="phoneRow3"></select>
+          </label>
+        </div>
+
+        <h2>CSV Logging</h2>
+        <p>Start/stop CSV logging and choose output file name.</p>
+        <div class="row">
+          <label>
+            File name
+            <input id="logFileName" type="text" value="logs/live_values.csv" />
+          </label>
+        </div>
+        <div class="row">
+          <button id="logStart">Start Logging</button>
+          <button id="logStop" class="danger">Stop Logging</button>
+          <span id="logStatus" class="sub">Logging: unknown</span>
+        </div>
+      </section>
+
+      <section id="dashboard" class="dashboard"></section>
+    </main>
+
+    <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
+
+    <template id="widgetRowTemplate">
+      <div class="widget-row">
+        <input type="checkbox" class="widget-enabled" />
+        <span class="widget-label"></span>
+        <button class="small up">Up</button>
+        <button class="small down">Down</button>
+      </div>
+    </template>
+
+    <script src="/web/app.js"></script>
+  </body>
+</html>

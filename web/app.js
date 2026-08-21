@@ -1,0 +1,513 @@
+const defaultWidgets = [
+  { key: "aws", label: "Apparent Wind Speed", type: "metric", unit: "m/s", enabled: true },
+  { key: "aws_kn", label: "Apparent Wind Speed", type: "metric", unit: "kn", enabled: false },
+  { key: "awa", label: "Apparent Wind Angle", type: "metric", unit: "deg", enabled: true },
+  { key: "tws", label: "True Wind Speed", type: "metric", unit: "m/s", enabled: true },
+  { key: "tws_kn", label: "True Wind Speed", type: "metric", unit: "kn", enabled: false },
+  { key: "twa", label: "True Wind Angle", type: "metric", unit: "deg", enabled: true },
+  { key: "bsp", label: "Boat Speed", type: "metric", unit: "kn", enabled: true },
+  { key: "sog", label: "Speed Over Ground", type: "metric", unit: "kn", enabled: false },
+  { key: "selected_speed_kn", label: "Selected Speed", type: "metric", unit: "kn", enabled: false },
+  { key: "cog", label: "Course Over Ground", type: "metric", unit: "deg", enabled: false },
+  { key: "dep", label: "Depth", type: "metric", unit: "m", enabled: false },
+  { key: "lat", label: "Latitude", type: "metric", unit: "deg", enabled: false },
+  { key: "lon", label: "Longitude", type: "metric", unit: "deg", enabled: false },
+  { key: "lat_raw", label: "Latitude Raw", type: "metric", unit: "", enabled: false },
+  { key: "lon_raw", label: "Longitude Raw", type: "metric", unit: "", enabled: false },
+  { key: "gps_time", label: "GPS Time", type: "metric", unit: "", enabled: false },
+  { key: "tbs_kn", label: "TBS", type: "metric", unit: "kn", enabled: true },
+  { key: "polar_percent", label: "Polar %", type: "metric", unit: "%", enabled: true },
+  { key: "target_speed_kn", label: "Target Speed", type: "metric", unit: "kn", enabled: false },
+  { key: "target_twa_deg", label: "Target TWA", type: "metric", unit: "deg", enabled: false },
+  { key: "actual_vmg_kn", label: "Actual VMG", type: "metric", unit: "kn", enabled: true },
+  { key: "target_vmg_kn", label: "Target VMG", type: "metric", unit: "kn", enabled: false },
+  { key: "mode", label: "Polar Mode", type: "metric", unit: "", enabled: false },
+  { key: "speed_source", label: "Speed Source", type: "metric", unit: "", enabled: false },
+  { key: "trend_speed", label: "Speed Trend", type: "trend", enabled: true },
+  { key: "trend_polar", label: "Polar Trend", type: "trend", enabled: false },
+  { key: "frames_seen", label: "Frame Health", type: "text", enabled: false }
+];
+
+let widgets = structuredClone(defaultWidgets);
+let latestState = {};
+let trend = [];
+let phoneRows = ["tws", "twa", "tbs_kn"];
+let layoutSignature = "";
+
+const dashboard = document.getElementById("dashboard");
+const widgetConfig = document.getElementById("widgetConfig");
+const connLabel = document.getElementById("connection");
+const profileSelect = document.getElementById("profileSelect");
+const profileName = document.getElementById("profileName");
+const phoneRow1 = document.getElementById("phoneRow1");
+const phoneRow2 = document.getElementById("phoneRow2");
+const phoneRow3 = document.getElementById("phoneRow3");
+const logFileNameInput = document.getElementById("logFileName");
+const logStatus = document.getElementById("logStatus");
+const logStartBtn = document.getElementById("logStart");
+const logStopBtn = document.getElementById("logStop");
+const toastHost = document.getElementById("toastHost");
+
+const showControls = new URLSearchParams(window.location.search).get("controls") === "1";
+if (!showControls) {
+  document.body.classList.add("clean-view");
+}
+
+function fmt(value, decimals = 2) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "-";
+  return Number(value).toFixed(decimals);
+}
+
+function fmtWindAngle(value, decimals = 1) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "-";
+  const side = value >= 0 ? "S <" : "> P";
+  return `${Math.abs(Number(value)).toFixed(decimals)} ${side}`;
+}
+
+function showToast(message, kind = "ok") {
+  if (!toastHost || !message) return;
+  const toast = document.createElement("div");
+  toast.className = `toast ${kind === "err" ? "err" : "ok"}`;
+  toast.textContent = message;
+  toastHost.appendChild(toast);
+
+  requestAnimationFrame(() => {
+    toast.classList.add("show");
+  });
+
+  window.setTimeout(() => {
+    toast.classList.remove("show");
+    window.setTimeout(() => toast.remove(), 180);
+  }, 2400);
+}
+
+async function parseErrorResponse(response) {
+  let detail = `HTTP ${response.status}`;
+  try {
+    const data = await response.json();
+    if (data && typeof data.detail === "string" && data.detail.trim()) {
+      detail = data.detail.trim();
+    }
+  } catch {
+    // Keep fallback detail.
+  }
+  return detail;
+}
+
+function createCard(title, metric, sub = "") {
+  const card = document.createElement("article");
+  card.className = "card";
+  card.innerHTML = `<h3>${title}</h3><div class="metric">${metric}</div><div class="sub">${sub}</div>`;
+  return card;
+}
+
+function isPhonePortraitClean() {
+  return document.body.classList.contains("clean-view")
+    && window.matchMedia("(max-width: 760px) and (orientation: portrait)").matches;
+}
+
+function getWidgetByKey(key) {
+  return widgets.find((w) => w.key === key) || null;
+}
+
+function hydrateWidgets(profileWidgets) {
+  if (!Array.isArray(profileWidgets) || profileWidgets.length === 0) {
+    return structuredClone(defaultWidgets);
+  }
+
+  const byKey = new Map(profileWidgets.map((w) => [w.key, w]));
+  const merged = profileWidgets.map((w) => {
+    const base = defaultWidgets.find((d) => d.key === w.key);
+    return base ? { ...base, ...w } : w;
+  });
+
+  for (const def of defaultWidgets) {
+    if (!byKey.has(def.key)) {
+      merged.push({ ...def });
+    }
+  }
+
+  return merged;
+}
+
+function normalizePhoneRows(rows) {
+  const defaults = ["tws", "twa", "tbs_kn"];
+  if (!Array.isArray(rows) || rows.length !== 3) return defaults;
+  return rows.map((key, idx) => {
+    if (key === "target_speed_kn") return "tbs_kn";
+    return key || defaults[idx];
+  });
+}
+
+function renderWidgetCard(w) {
+  if (!w) return null;
+
+  if (w.type === "metric") {
+    const title = w.unit ? `${w.label} (${w.unit})` : w.label;
+    const rawValue = latestState[w.key];
+    let metricText = typeof rawValue === "string" ? rawValue : fmt(rawValue);
+
+    if (w.key === "polar_percent") {
+      metricText = fmt(latestState[w.key], 1);
+    }
+
+    if (w.key === "awa") {
+      metricText = fmtWindAngle(latestState[w.key], 1);
+    }
+
+    if (w.key === "twa") {
+      metricText = fmtWindAngle(latestState[w.key], 0);
+    }
+
+    if (w.key === "target_twa_deg") {
+      metricText = fmt(latestState[w.key], 0);
+    }
+
+    if (w.key === "lat" || w.key === "lon") {
+      metricText = fmt(latestState[w.key], 5);
+    }
+
+    return { title, metric: metricText, sub: "" };
+  }
+
+  if (w.type === "text") {
+    const frames = latestState.frames_seen || {};
+    const text = Object.entries(frames).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}:${v}`).join("  ") || "-";
+    return { title: "Frame Health", metric: text, sub: "Top frame counters" };
+  }
+
+  if (w.type === "trend") {
+    const metric = w.key === "trend_polar" ? "polar_percent" : "bsp";
+    return { title: w.label, trendSvg: drawTrend(metric), sub: `Latest: ${fmt(latestState[metric])}` };
+  }
+
+  return null;
+}
+
+function drawTrend(series, width = 300, height = 75) {
+  const values = trend.slice(-30).map((d) => d[series]).filter((v) => v !== null && v !== undefined);
+  if (!values.length) return "";
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const spread = Math.max(max - min, 0.001);
+  const points = values.map((v, i) => {
+    const x = (i / Math.max(values.length - 1, 1)) * width;
+    const y = height - ((v - min) / spread) * (height - 8) - 4;
+    return `${x},${y}`;
+  }).join(" ");
+  return `<svg class="spark" viewBox="0 0 ${width} ${height}"><polyline fill="none" stroke="#0ea5a6" stroke-width="3" points="${points}" /></svg>`;
+}
+
+function renderDashboard() {
+  let activeWidgets;
+  if (isPhonePortraitClean()) {
+    activeWidgets = phoneRows.map((key) => getWidgetByKey(key)).filter(Boolean);
+  } else {
+    activeWidgets = widgets.filter((w) => w.enabled);
+  }
+
+  const signature = `${isPhonePortraitClean() ? "phone" : "full"}|${activeWidgets.map((w) => w.key).join("|")}`;
+
+  if (signature !== layoutSignature || dashboard.children.length !== activeWidgets.length) {
+    dashboard.innerHTML = "";
+    activeWidgets.forEach((w) => {
+      const card = document.createElement("article");
+      card.className = "card";
+      card.dataset.key = w.key;
+      dashboard.appendChild(card);
+    });
+    layoutSignature = signature;
+  }
+
+  activeWidgets.forEach((w, idx) => {
+    const card = dashboard.children[idx];
+    const model = renderWidgetCard(w);
+    if (!card || !model) return;
+
+    if (model.trendSvg !== undefined) {
+      card.innerHTML = `<h3>${model.title}</h3>${model.trendSvg}<div class="sub">${model.sub}</div>`;
+    } else {
+      card.innerHTML = `<h3>${model.title}</h3><div class="metric">${model.metric}</div><div class="sub">${model.sub || ""}</div>`;
+    }
+  });
+}
+
+function renderPhoneRowSelectors() {
+  const selectors = [phoneRow1, phoneRow2, phoneRow3];
+  const options = widgets.map((w) => ({ value: w.key, label: w.label }));
+
+  selectors.forEach((select, idx) => {
+    if (!select) return;
+    select.innerHTML = "";
+    options.forEach((optData) => {
+      const opt = document.createElement("option");
+      opt.value = optData.value;
+      opt.textContent = optData.label;
+      select.appendChild(opt);
+    });
+
+    const selectedKey = phoneRows[idx] || options[0]?.value;
+    if (selectedKey) {
+      select.value = selectedKey;
+    }
+
+    select.onchange = () => {
+      phoneRows[idx] = select.value;
+      renderDashboard();
+    };
+  });
+}
+
+function renderWidgetConfig() {
+  widgetConfig.innerHTML = "";
+  widgets.forEach((w, idx) => {
+    const row = document.getElementById("widgetRowTemplate").content.firstElementChild.cloneNode(true);
+    const checkbox = row.querySelector(".widget-enabled");
+    checkbox.checked = w.enabled;
+    checkbox.addEventListener("change", () => {
+      widgets[idx].enabled = checkbox.checked;
+      renderDashboard();
+    });
+    row.querySelector(".widget-label").textContent = w.label;
+    row.querySelector(".up").addEventListener("click", () => moveWidget(idx, -1));
+    row.querySelector(".down").addEventListener("click", () => moveWidget(idx, 1));
+    widgetConfig.appendChild(row);
+  });
+}
+
+function moveWidget(idx, delta) {
+  const next = idx + delta;
+  if (next < 0 || next >= widgets.length) return;
+  const copy = [...widgets];
+  [copy[idx], copy[next]] = [copy[next], copy[idx]];
+  widgets = copy;
+  renderWidgetConfig();
+  renderDashboard();
+}
+
+async function loadProfiles() {
+  const res = await fetch("/api/profiles");
+  const data = await res.json();
+  profileSelect.innerHTML = "";
+  data.forEach((p) => {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.name;
+    profileSelect.appendChild(opt);
+  });
+  if (data.length) {
+    profileSelect.value = data[0].id;
+    await applyProfile(data[0].id);
+  }
+}
+
+async function applyProfile(id) {
+  const res = await fetch(`/api/profiles/${id}`);
+  const profile = await res.json();
+  profileName.value = profile.name || "";
+  widgets = hydrateWidgets(profile.widgets);
+  phoneRows = normalizePhoneRows(profile.phone_rows);
+  renderWidgetConfig();
+  renderPhoneRowSelectors();
+  renderDashboard();
+}
+
+async function saveProfile() {
+  const payload = {
+    name: profileName.value.trim() || "Unnamed",
+    widgets,
+    phone_rows: phoneRows
+  };
+
+  const id = profileSelect.value;
+  try {
+    if (!id) {
+      const created = await fetch("/api/profiles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (!created.ok) {
+        const detail = await parseErrorResponse(created);
+        showToast(`Profile create failed: ${detail}`, "err");
+        return;
+      }
+
+      const newProfile = await created.json();
+      await loadProfiles();
+      profileSelect.value = newProfile.id;
+      showToast(`Profile created: ${payload.name}`, "ok");
+      return;
+    }
+
+    const updated = await fetch(`/api/profiles/${id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    if (!updated.ok) {
+      const detail = await parseErrorResponse(updated);
+      showToast(`Profile save failed: ${detail}`, "err");
+      return;
+    }
+
+    await loadProfiles();
+    profileSelect.value = id;
+    showToast(`Profile saved: ${payload.name}`, "ok");
+  } catch {
+    showToast("Profile save failed: network error", "err");
+  }
+}
+
+async function deleteProfile() {
+  const id = profileSelect.value;
+  if (!id) return;
+  try {
+    const response = await fetch(`/api/profiles/${id}`, { method: "DELETE" });
+    if (!response.ok) {
+      const detail = await parseErrorResponse(response);
+      showToast(`Profile delete failed: ${detail}`, "err");
+      return;
+    }
+
+    await loadProfiles();
+    showToast("Profile deleted", "ok");
+  } catch {
+    showToast("Profile delete failed: network error", "err");
+  }
+}
+
+async function applyRuntimeConfig() {
+  const speedSource = document.getElementById("speedSource").value;
+  const updateRate = Number(document.getElementById("updateRate").value || "1");
+
+  try {
+    const response = await fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ speed_source: speedSource, update_rate: updateRate })
+    });
+    if (!response.ok) {
+      const detail = await parseErrorResponse(response);
+      showToast(`Runtime update failed: ${detail}`, "err");
+      return;
+    }
+
+    showToast(`Runtime updated: ${speedSource.toUpperCase()} @ ${updateRate} Hz`, "ok");
+  } catch {
+    showToast("Runtime update failed: network error", "err");
+  }
+}
+
+async function refreshLoggingStatus() {
+  if (!logStatus) return;
+  try {
+    const res = await fetch("/api/logging");
+    const data = await res.json();
+    const modeText = data.mode === "cycle" ? "cycle" : `fixed ${data.log_rate} Hz`;
+    logStatus.textContent = data.enabled ? `Logging: ON (${modeText})` : "Logging: OFF";
+    if (data.path && logFileNameInput) {
+      logFileNameInput.value = data.path;
+    }
+  } catch {
+    logStatus.textContent = "Logging: unavailable";
+  }
+}
+
+async function startLoggingFromUi() {
+  if (!logFileNameInput) return;
+  const fileName = logFileNameInput.value.trim();
+  if (!fileName) {
+    if (logStatus) logStatus.textContent = "Logging: file name required";
+    showToast("Logging start failed: file name required", "err");
+    return;
+  }
+
+  try {
+    const response = await fetch("/api/logging/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_name: fileName })
+    });
+
+    if (!response.ok) {
+      const detail = await parseErrorResponse(response);
+      showToast(`Logging start failed: ${detail}`, "err");
+      return;
+    }
+
+    await refreshLoggingStatus();
+    showToast(`Logging started: ${fileName}`, "ok");
+  } catch {
+    showToast("Logging start failed: network error", "err");
+  }
+}
+
+async function stopLoggingFromUi() {
+  try {
+    const response = await fetch("/api/logging/stop", { method: "POST" });
+    if (!response.ok) {
+      const detail = await parseErrorResponse(response);
+      showToast(`Logging stop failed: ${detail}`, "err");
+      return;
+    }
+
+    await refreshLoggingStatus();
+    showToast("Logging stopped", "ok");
+  } catch {
+    showToast("Logging stop failed: network error", "err");
+  }
+}
+
+function connectWs() {
+  const scheme = window.location.protocol === "https:" ? "wss" : "ws";
+  const ws = new WebSocket(`${scheme}://${window.location.host}/ws/live`);
+
+  ws.onopen = () => { connLabel.textContent = "Connected"; };
+  ws.onclose = () => {
+    connLabel.textContent = "Disconnected, retrying...";
+    setTimeout(connectWs, 1200);
+  };
+  ws.onerror = () => {
+    connLabel.textContent = "Socket error";
+  };
+
+  ws.onmessage = (event) => {
+    latestState = JSON.parse(event.data);
+    trend.push(latestState);
+    if (trend.length > 240) trend = trend.slice(-240);
+    renderDashboard();
+  };
+}
+
+document.getElementById("loadProfile").addEventListener("click", async () => {
+  const id = profileSelect.value;
+  if (id) await applyProfile(id);
+});
+
+document.getElementById("newProfile").addEventListener("click", () => {
+  profileSelect.value = "";
+  profileName.value = "";
+  widgets = structuredClone(defaultWidgets);
+  phoneRows = ["tws", "twa", "tbs_kn"];
+  renderWidgetConfig();
+  renderPhoneRowSelectors();
+  renderDashboard();
+});
+
+document.getElementById("saveProfile").addEventListener("click", saveProfile);
+document.getElementById("deleteProfile").addEventListener("click", deleteProfile);
+document.getElementById("applyRuntime").addEventListener("click", applyRuntimeConfig);
+if (logStartBtn) logStartBtn.addEventListener("click", startLoggingFromUi);
+if (logStopBtn) logStopBtn.addEventListener("click", stopLoggingFromUi);
+
+renderWidgetConfig();
+renderPhoneRowSelectors();
+renderDashboard();
+loadProfiles().catch(() => {});
+refreshLoggingStatus().catch(() => {});
+connectWs();
+
+window.addEventListener("resize", () => {
+  renderDashboard();
+});

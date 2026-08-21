@@ -42,6 +42,13 @@ def u16le(data: bytes, offset: int = 0) -> int:
     return data[offset] | (data[offset + 1] << 8)
 
 
+def i32le(data: bytes, offset: int = 0) -> int:
+    value = int.from_bytes(data[offset:offset + 4], byteorder="little", signed=False)
+    if value & 0x80000000:
+        value -= 0x100000000
+    return value
+
+
 @dataclass
 class Nx2Values:
 
@@ -77,6 +84,8 @@ class Nx2Values:
 
     lat: Optional[float] = None
     lon: Optional[float] = None
+    lat_raw: Optional[int] = None
+    lon_raw: Optional[int] = None
 
     gps_time: Optional[str] = None
 
@@ -162,6 +171,28 @@ class FdxMiniDecoder:
             self.values.raw_070304 = frame.hex(' ').upper()
             self.values.dep = u16le(body, 0) * self.depth_scale
 
+        elif header == b'\x20\x08\x28' and len(body) >= 9:
+            # Observed payload shape:
+            #   [lat_deg, lat_min_lo, lat_min_hi, lon_deg, lon_min_lo, lon_min_hi, flags0, flags1, chk]
+            # Minutes are in 1/1000 minute units, so decimal degrees are:
+            #   deg + (min_x1000 / 60000)
+            lat_deg = body[0]
+            lat_min_x1000 = u16le(body, 1)
+            lon_deg = body[3]
+            lon_min_x1000 = u16le(body, 4)
+
+            if lat_deg <= 90 and lon_deg <= 180 and lat_min_x1000 < 60000 and lon_min_x1000 < 60000:
+                self.values.lat_raw = lat_deg * 60000 + lat_min_x1000
+                self.values.lon_raw = lon_deg * 60000 + lon_min_x1000
+                self.values.lat = lat_deg + (lat_min_x1000 / 60000.0)
+                self.values.lon = lon_deg + (lon_min_x1000 / 60000.0)
+
+        elif header == b'\x24\x07\x23' and len(body) >= 8:
+            # Time bytes are stable in captures and map cleanly to HH:MM:SS.
+            hh, mm, ss = body[0], body[1], body[2]
+            if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+                self.values.gps_time = f"{hh:02d}:{mm:02d}:{ss:02d}"
+
         """
         elif header == b'\x07\x03\x04' and len(body) >= 4:
             self.values.raw_070304 = frame.hex(' ').upper()
@@ -190,8 +221,8 @@ class FrameAssembler:
         b'\x21\x04\x25': 9,   # SOG/COG
         b'\x00\x02\x02': 7,   # BSP/STW
         b'\x07\x03\x04': 8,   # DST200 depth/STW group, as in libfdx
-        b'\x20\x08\x28': 13,  # GPS position, not decoded in MVP
-        b'\x24\x07\x23': 12,  # GPS time, not decoded in MVP
+        b'\x20\x08\x28': 13,  # GPS position
+        b'\x24\x07\x23': 12,  # GPS time
     }
 
     def __init__(self, max_len: int = 64):

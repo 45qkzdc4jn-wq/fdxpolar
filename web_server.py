@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+import argparse
+import asyncio
+import contextlib
+import csv
+import json
+import threading
+import time
+import uuid
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+import uvicorn
+
+from live_polar import iter_log_bytes, iter_serial_bytes
+from nx2_fdx_min import FdxMiniDecoder, FrameAssembler
+from polar_engine import Nx2Polar, OrcPolar
+
+MS_TO_KNOTS = 1.943844
+
+
+class CsvStateLogger:
+    def __init__(self, path: str):
+        self.path = Path(path).resolve()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fp = self.path.open("a", newline="", encoding="utf-8")
+        self.writer: Optional[csv.DictWriter] = None
+        self.fieldnames: List[str] = []
+
+    def write(self, row: Dict[str, Any]):
+        if self.writer is None:
+            self.fieldnames = list(row.keys())
+            self.writer = csv.DictWriter(self.fp, fieldnames=self.fieldnames, extrasaction="ignore")
+            if self.fp.tell() == 0:
+                self.writer.writeheader()
+
+        self.writer.writerow({key: row.get(key) for key in self.fieldnames})
+        self.fp.flush()
+
+    def close(self):
+        self.fp.close()
+
+
+class PolarLiveService:
+    BASE_CYCLE_HEADERS = {
+        b"\x01\x04\x05",  # AWS/AWA
+        b"\x12\x04\x16",  # TWS/TWA
+        b"\x21\x04\x25",  # SOG/COG
+        b"\x00\x02\x02",  # BSP
+        b"\x07\x03\x04",  # DEPTH
+    }
+    OPTIONAL_CYCLE_HEADERS = {
+        b"\x20\x08\x28",  # GPS position
+        b"\x24\x07\x23",  # GPS time
+    }
+
+    def __init__(
+        self,
+        polar_path: str,
+        source_mode: str,
+        serial_port: str,
+        initial_baud: int,
+        fdx_baud: int,
+        send_fdx_request: bool,
+        simulate_log: Optional[str],
+        playback_speed: float,
+        speed_source: str,
+        bsp_scale: float,
+        bsp_offset: float,
+        depth_scale: float,
+        update_rate: float,
+        csv_log_path: Optional[str],
+        log_rate: float,
+    ):
+        if polar_path.lower().endswith((".nxp", ".txt")):
+            self.polar = Nx2Polar(polar_path)
+        else:
+            self.polar = OrcPolar(polar_path)
+
+        self.source_mode = source_mode
+        self.serial_port = serial_port
+        self.initial_baud = initial_baud
+        self.fdx_baud = fdx_baud
+        self.send_fdx_request = send_fdx_request
+        self.simulate_log = simulate_log
+        self.playback_speed = max(playback_speed, 0.1)
+
+        self.speed_source = speed_source
+        self.update_rate = max(update_rate, 0.2)
+        self.log_rate = float(log_rate)
+
+        self.decoder = FdxMiniDecoder(bsp_scale=bsp_scale, bsp_offset=bsp_offset, depth_scale=depth_scale)
+        self.assembler = FrameAssembler()
+
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self.csv_logger = CsvStateLogger(csv_log_path) if csv_log_path else None
+        self._cycle_seen_headers: set[bytes] = set()
+        self._cycle_required_headers: set[bytes] = set(self.BASE_CYCLE_HEADERS)
+
+        self._seq = 0
+        self._state: Dict[str, Any] = {
+            "status": "starting",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "speed_source": self.speed_source,
+            "update_rate": self.update_rate,
+            "frames_seen": {},
+        }
+
+    def _iter_source(self):
+        if self.source_mode == "simulate":
+            if not self.simulate_log:
+                raise RuntimeError("simulate mode requires --simulate-log")
+            return iter_log_bytes(
+                self.simulate_log,
+                direction="NX2->PC",
+                playback_speed=self.playback_speed,
+            )
+
+        return iter_serial_bytes(
+            port=self.serial_port,
+            initial_baud=self.initial_baud,
+            fdx_baud=self.fdx_baud,
+            send_fdx_request=self.send_fdx_request,
+        )
+
+    def _snapshot(self, result) -> Dict[str, Any]:
+        values = self.decoder.values
+        payload = asdict(values)
+        payload["aws_kn"] = values.aws * MS_TO_KNOTS if values.aws is not None else None
+        payload["tws_kn"] = values.tws * MS_TO_KNOTS if values.tws is not None else None
+        payload["selected_speed_kn"] = values.bsp if self.speed_source == "bsp" else values.sog
+        payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        payload["speed_source"] = self.speed_source
+        payload["update_rate"] = self.update_rate
+        payload["frames_seen"] = dict(self.decoder.frames_seen)
+
+        # Optional polar fields are always present to simplify client rendering.
+        payload.update(
+            {
+                "mode": None,
+                "tbs_kn": None,
+                "polar_percent": None,
+                "actual_vmg_kn": None,
+                "target_twa_deg": None,
+                "target_speed_kn": None,
+                "target_vmg_kn": None,
+            }
+        )
+
+        if result is not None:
+            payload.update(
+                {
+                    "mode": result.mode,
+                    "tbs_kn": result.tbs_kn,
+                    "polar_percent": result.polar_percent,
+                    "actual_vmg_kn": result.actual_vmg_kn,
+                    "target_twa_deg": result.target_twa_deg,
+                    "target_speed_kn": result.target_speed_kn,
+                    "target_vmg_kn": result.target_vmg_kn,
+                }
+            )
+        return payload
+
+    def _calculate_polar_result(self):
+        values = self.decoder.values
+        speed = values.bsp if self.speed_source == "bsp" else values.sog
+        if values.tws is None or values.twa is None or speed is None:
+            return None
+
+        tws_kn = values.tws * MS_TO_KNOTS
+        try:
+            return self.polar.calculate(tws_kn, values.twa, speed)
+        except Exception as exc:  # defensive runtime guard
+            with self._lock:
+                self._state["last_error"] = str(exc)
+            return None
+
+    def _run(self):
+        period = 1.0 / self.update_rate
+        log_period = (1.0 / self.log_rate) if self.log_rate > 0 else None
+        next_emit = 0.0
+        next_log = 0.0
+
+        try:
+            byte_iter = self._iter_source()
+            with self._lock:
+                self._state["status"] = "running"
+
+            for byte in byte_iter:
+                if self._stop.is_set():
+                    break
+
+                saw_frame = False
+                for frame in self.assembler.feed(byte):
+                    saw_frame = True
+                    hdr = bytes(frame[:3])
+                    self.decoder.decode_frame(frame)
+                    self._cycle_seen_headers.add(hdr)
+
+                    # If optional data appears on this bus, include it in cycle completeness.
+                    if hdr in self.OPTIONAL_CYCLE_HEADERS:
+                        self._cycle_required_headers.add(hdr)
+
+                if not saw_frame:
+                    continue
+
+                result = self._calculate_polar_result()
+
+                with self._lock:
+                    logger = self.csv_logger
+
+                if logger is not None:
+                    if log_period is None:
+                        # Default mode: write one row when a full bus-value cycle has been observed.
+                        should_log = self._cycle_required_headers.issubset(self._cycle_seen_headers)
+                    else:
+                        should_log = time.time() >= next_log
+
+                    if should_log:
+                        # Keep write + cycle reset atomic with runtime start/stop logging controls.
+                        with self._lock:
+                            if self.csv_logger is logger:
+                                logger.write(self._snapshot(result))
+                                if log_period is None:
+                                    self._cycle_seen_headers.clear()
+                                else:
+                                    next_log = time.time() + log_period
+
+                now = time.time()
+                if now < next_emit:
+                    continue
+
+                snapshot = self._snapshot(result)
+                with self._lock:
+                    self._seq += 1
+                    snapshot["seq"] = self._seq
+                    self._state = snapshot
+
+                next_emit = now + period
+
+        except Exception as exc:
+            with self._lock:
+                self._state["status"] = "error"
+                self._state["last_error"] = str(exc)
+        finally:
+            old_logger = None
+            with self._lock:
+                old_logger = self.csv_logger
+                self.csv_logger = None
+            if old_logger is not None:
+                old_logger.close()
+            with self._lock:
+                if self._state.get("status") != "error":
+                    self._state["status"] = "stopped"
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def get_state(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._state)
+
+    def get_seq(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def update_runtime(self, speed_source: Optional[str], update_rate: Optional[float]):
+        if speed_source in {"bsp", "sog"}:
+            self.speed_source = speed_source
+        if update_rate is not None:
+            self.update_rate = max(float(update_rate), 0.2)
+
+        with self._lock:
+            self._state["speed_source"] = self.speed_source
+            self._state["update_rate"] = self.update_rate
+
+    def get_logging_state(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self.csv_logger is not None,
+                "path": str(self.csv_logger.path) if self.csv_logger is not None else None,
+                "log_rate": self.log_rate,
+                "mode": "cycle" if self.log_rate <= 0 else "fixed-rate",
+            }
+
+    def start_logging(self, file_name: str):
+        if not file_name or not str(file_name).strip():
+            raise ValueError("file_name is required")
+
+        new_logger = CsvStateLogger(str(file_name).strip())
+        old_logger = None
+        with self._lock:
+            old_logger = self.csv_logger
+            self.csv_logger = new_logger
+            self._cycle_seen_headers.clear()
+
+        if old_logger is not None:
+            old_logger.close()
+
+    def stop_logging(self):
+        old_logger = None
+        with self._lock:
+            old_logger = self.csv_logger
+            self.csv_logger = None
+            self._cycle_seen_headers.clear()
+
+        if old_logger is not None:
+            old_logger.close()
+
+
+class ProfileStore:
+    def __init__(self, path: Path):
+        self.path = path
+        self._lock = threading.Lock()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.path.exists():
+            self.path.write_text(json.dumps({"profiles": []}, indent=2), encoding="utf-8")
+
+    def _read(self) -> Dict[str, Any]:
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return {"profiles": []}
+
+    def _write(self, data: Dict[str, Any]):
+        self.path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    def list(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            data = self._read()
+            return [{"id": p["id"], "name": p.get("name", "Unnamed")} for p in data.get("profiles", [])]
+
+    def get(self, profile_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            data = self._read()
+            for profile in data.get("profiles", []):
+                if profile["id"] == profile_id:
+                    return profile
+            return None
+
+    def create(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            data = self._read()
+            profile = {
+                "id": uuid.uuid4().hex[:10],
+                "name": payload.get("name", "Unnamed"),
+                "widgets": payload.get("widgets", []),
+                "phone_rows": payload.get("phone_rows", ["tws", "twa", "polar_percent"]),
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            data.setdefault("profiles", []).append(profile)
+            self._write(data)
+            return profile
+
+    def update(self, profile_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            data = self._read()
+            for profile in data.get("profiles", []):
+                if profile["id"] == profile_id:
+                    profile["name"] = payload.get("name", profile.get("name", "Unnamed"))
+                    profile["widgets"] = payload.get("widgets", profile.get("widgets", []))
+                    profile["phone_rows"] = payload.get("phone_rows", profile.get("phone_rows", ["tws", "twa", "polar_percent"]))
+                    profile["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    self._write(data)
+                    return profile
+            return None
+
+    def delete(self, profile_id: str) -> bool:
+        with self._lock:
+            data = self._read()
+            before = len(data.get("profiles", []))
+            data["profiles"] = [p for p in data.get("profiles", []) if p["id"] != profile_id]
+            if len(data["profiles"]) == before:
+                return False
+            self._write(data)
+            return True
+
+
+class WsHub:
+    def __init__(self):
+        self.clients: set[WebSocket] = set()
+        self._lock = asyncio.Lock()
+
+    async def connect(self, ws: WebSocket):
+        await ws.accept()
+        async with self._lock:
+            self.clients.add(ws)
+
+    async def disconnect(self, ws: WebSocket):
+        async with self._lock:
+            if ws in self.clients:
+                self.clients.remove(ws)
+
+    async def broadcast(self, payload: Dict[str, Any]):
+        dead = []
+        async with self._lock:
+            for ws in self.clients:
+                try:
+                    await ws.send_json(payload)
+                except Exception:
+                    dead.append(ws)
+            for ws in dead:
+                self.clients.remove(ws)
+
+
+def create_app(args):
+    service = PolarLiveService(
+        polar_path=args.polar,
+        source_mode="simulate" if args.simulate_log else "serial",
+        serial_port=args.port,
+        initial_baud=args.initial_baud,
+        fdx_baud=args.fdx_baud,
+        send_fdx_request=not args.no_fdx_request,
+        simulate_log=args.simulate_log,
+        playback_speed=args.playback_speed,
+        speed_source=args.speed_source,
+        bsp_scale=args.bsp_scale,
+        bsp_offset=args.bsp_offset,
+        depth_scale=args.depth_scale,
+        update_rate=args.update_rate,
+        csv_log_path=args.csv_log,
+        log_rate=args.log_rate,
+    )
+
+    web_dir = Path(args.web_dir).resolve()
+    profile_store = ProfileStore(Path(args.profile_store).resolve())
+    ws_hub = WsHub()
+
+    app = FastAPI(title="FDX Polar Dashboard", version="1.0")
+    app.mount("/web", StaticFiles(directory=str(web_dir)), name="web")
+
+    @app.on_event("startup")
+    async def _startup():
+        service.start()
+
+        # Create a default profile if none exists yet.
+        if not profile_store.list():
+            profile_store.create(
+                {
+                    "name": "Default",
+                    "widgets": [],
+                }
+            )
+
+        async def publisher_loop():
+            last_seq = -1
+            while True:
+                await asyncio.sleep(0.1)
+                state = service.get_state()
+                seq = int(state.get("seq", 0))
+                if seq != last_seq:
+                    await ws_hub.broadcast(state)
+                    last_seq = seq
+
+        app.state.publisher_task = asyncio.create_task(publisher_loop())
+
+    @app.on_event("shutdown")
+    async def _shutdown():
+        task = getattr(app.state, "publisher_task", None)
+        if task:
+            task.cancel()
+            with contextlib.suppress(Exception):
+                await task
+        service.stop()
+
+    @app.get("/")
+    async def root():
+        return FileResponse(web_dir / "index.html")
+
+    @app.get("/api/state")
+    async def state():
+        return service.get_state()
+
+    @app.post("/api/config")
+    async def config(payload: Dict[str, Any]):
+        service.update_runtime(payload.get("speed_source"), payload.get("update_rate"))
+        return {"ok": True, "state": service.get_state()}
+
+    @app.get("/api/logging")
+    async def logging_state():
+        return service.get_logging_state()
+
+    @app.post("/api/logging/start")
+    async def logging_start(payload: Dict[str, Any]):
+        file_name = str(payload.get("file_name", "")).strip()
+        if not file_name:
+            raise HTTPException(status_code=400, detail="file_name is required")
+        service.start_logging(file_name)
+        return {"ok": True, "logging": service.get_logging_state()}
+
+    @app.post("/api/logging/stop")
+    async def logging_stop():
+        service.stop_logging()
+        return {"ok": True, "logging": service.get_logging_state()}
+
+    @app.get("/api/profiles")
+    async def profiles():
+        return profile_store.list()
+
+    @app.get("/api/profiles/{profile_id}")
+    async def get_profile(profile_id: str):
+        profile = profile_store.get(profile_id)
+        if not profile:
+            raise HTTPException(status_code=404, detail="profile not found")
+        return profile
+
+    @app.post("/api/profiles")
+    async def create_profile(payload: Dict[str, Any]):
+        return profile_store.create(payload)
+
+    @app.put("/api/profiles/{profile_id}")
+    async def update_profile(profile_id: str, payload: Dict[str, Any]):
+        profile = profile_store.update(profile_id, payload)
+        if not profile:
+            raise HTTPException(status_code=404, detail="profile not found")
+        return profile
+
+    @app.delete("/api/profiles/{profile_id}")
+    async def delete_profile(profile_id: str):
+        if not profile_store.delete(profile_id):
+            raise HTTPException(status_code=404, detail="profile not found")
+        return {"ok": True}
+
+    @app.websocket("/ws/live")
+    async def ws_live(ws: WebSocket):
+        await ws_hub.connect(ws)
+        try:
+            await ws.send_json(service.get_state())
+            while True:
+                await asyncio.sleep(3600)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await ws_hub.disconnect(ws)
+
+    return app
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description="FDX Polar web dashboard server")
+    ap.add_argument("--polar", default="polar/polar.csv", help="ORC polar CSV file or NXP/TXT")
+    ap.add_argument("--port", default="/dev/ttyUSB0", help="Serial port for live NX2")
+    ap.add_argument("--initial-baud", type=int, default=4800)
+    ap.add_argument("--fdx-baud", type=int, default=19200)
+    ap.add_argument("--no-fdx-request", action="store_true", help="Do not send $PSILFDX,,R at startup")
+    ap.add_argument("--simulate-log", help="Use captured log instead of serial")
+    ap.add_argument("--speed-source", choices=["bsp", "sog"], default="bsp")
+    ap.add_argument("--bsp-scale", type=float, default=0.1)
+    ap.add_argument("--bsp-offset", type=float, default=0.0)
+    ap.add_argument("--depth-scale", type=float, default=0.01)
+    ap.add_argument("--update-rate", type=float, default=1.0, help="Dashboard update rate in Hz")
+    ap.add_argument("--csv-log", help="Path to CSV log file. If set, values are recorded continuously.")
+    ap.add_argument("--log-rate", type=float, default=0.0, help="CSV log rate in Hz. Use 0 for bus/frame rate.")
+    ap.add_argument("--playback-speed", type=float, default=1.0, help="Playback speed for simulation")
+    ap.add_argument("--host", default="0.0.0.0", help="Bind host (0.0.0.0 for LAN access)")
+    ap.add_argument("--http-port", type=int, default=8000, help="HTTP port")
+    ap.add_argument("--web-dir", default="web", help="Directory with static frontend files")
+    ap.add_argument("--profile-store", default="profiles.json", help="Path to profile JSON store")
+    return ap.parse_args()
+
+
+def main():
+    args = parse_args()
+    app = create_app(args)
+    uvicorn.run(app, host=args.host, port=args.http_port)
+
+
+if __name__ == "__main__":
+    main()
