@@ -47,12 +47,17 @@ let profileAutosaveTimer = null;
 let profileAutosaveInFlight = false;
 let profileAutosavePending = false;
 let profileSyncTimer = null;
+let runtimeInputsDirty = false;
 
 const dashboard = document.getElementById("dashboard");
 const widgetConfig = document.getElementById("widgetConfig");
 const connLabel = document.getElementById("connection");
 const profileSelect = document.getElementById("profileSelect");
 const profileName = document.getElementById("profileName");
+const speedSourceInput = document.getElementById("speedSource");
+const updateRateInput = document.getElementById("updateRate");
+const dampingEnabledInput = document.getElementById("dampingEnabled");
+const dampingTauInput = document.getElementById("dampingTau");
 const phoneRow1 = document.getElementById("phoneRow1");
 const phoneRow2 = document.getElementById("phoneRow2");
 const phoneRow3 = document.getElementById("phoneRow3");
@@ -71,6 +76,22 @@ if (!showControls) {
   document.body.classList.add("clean-view");
 }
 
+function isEditingRuntimeInputs() {
+  const active = document.activeElement;
+  return active === speedSourceInput
+    || active === updateRateInput
+    || active === dampingEnabledInput
+    || active === dampingTauInput;
+}
+
+function markRuntimeInputsDirty() {
+  runtimeInputsDirty = true;
+}
+
+function clearRuntimeInputsDirty() {
+  runtimeInputsDirty = false;
+}
+
 function fmt(value, decimals = 2) {
   if (value === null || value === undefined || Number.isNaN(value)) return "-";
   return Number(value).toFixed(decimals);
@@ -80,6 +101,30 @@ function fmtWindAngle(value, decimals = 1) {
   if (value === null || value === undefined || Number.isNaN(value)) return "-";
   const side = value >= 0 ? "S <" : "> P";
   return `${Math.abs(Number(value)).toFixed(decimals)} ${side}`;
+}
+
+function syncRuntimeInputsFromState(state) {
+  if (!state || typeof state !== "object") return;
+
+  if (runtimeInputsDirty || isEditingRuntimeInputs()) {
+    return;
+  }
+
+  if (speedSourceInput && state.speed_source) {
+    speedSourceInput.value = String(state.speed_source);
+  }
+
+  if (updateRateInput && document.activeElement !== updateRateInput && state.update_rate !== undefined && state.update_rate !== null) {
+    updateRateInput.value = String(state.update_rate);
+  }
+
+  if (dampingEnabledInput && state.damping_enabled !== undefined && state.damping_enabled !== null) {
+    dampingEnabledInput.value = state.damping_enabled ? "on" : "off";
+  }
+
+  if (dampingTauInput && document.activeElement !== dampingTauInput && state.damping_tau_s !== undefined && state.damping_tau_s !== null) {
+    dampingTauInput.value = String(state.damping_tau_s);
+  }
 }
 
 function showToast(message, kind = "ok") {
@@ -576,14 +621,21 @@ async function deleteProfile() {
 }
 
 async function applyRuntimeConfig() {
-  const speedSource = document.getElementById("speedSource").value;
-  const updateRate = Number(document.getElementById("updateRate").value || "1");
+  const speedSource = speedSourceInput ? speedSourceInput.value : "bsp";
+  const updateRate = Number(updateRateInput ? updateRateInput.value : "1");
+  const dampingEnabled = dampingEnabledInput ? dampingEnabledInput.value === "on" : false;
+  const dampingTau = Number(dampingTauInput ? dampingTauInput.value : "0");
 
   try {
     const response = await fetch("/api/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ speed_source: speedSource, update_rate: updateRate })
+      body: JSON.stringify({
+        speed_source: speedSource,
+        update_rate: updateRate,
+        damping_enabled: dampingEnabled,
+        damping_tau_s: dampingTau
+      })
     });
     if (!response.ok) {
       const detail = await parseErrorResponse(response);
@@ -591,7 +643,16 @@ async function applyRuntimeConfig() {
       return;
     }
 
-    showToast(`Runtime updated: ${speedSource.toUpperCase()} @ ${updateRate} Hz`, "ok");
+    const payload = await response.json();
+    clearRuntimeInputsDirty();
+    if (payload && payload.state) {
+      syncRuntimeInputsFromState(payload.state);
+    }
+
+    showToast(
+      `Runtime updated: ${speedSource.toUpperCase()} @ ${updateRate} Hz, PT2 ${dampingEnabled ? `on (${dampingTau}s)` : "off"}`,
+      "ok"
+    );
   } catch {
     showToast("Runtime update failed: network error", "err");
   }
@@ -672,6 +733,7 @@ function connectWs() {
 
   ws.onmessage = (event) => {
     latestState = JSON.parse(event.data);
+    syncRuntimeInputsFromState(latestState);
     trend.push(latestState);
     if (trend.length > 240) trend = trend.slice(-240);
     renderDashboard();
@@ -702,6 +764,13 @@ document.getElementById("deleteProfile").addEventListener("click", deleteProfile
 document.getElementById("applyRuntime").addEventListener("click", applyRuntimeConfig);
 if (logStartBtn) logStartBtn.addEventListener("click", startLoggingFromUi);
 if (logStopBtn) logStopBtn.addEventListener("click", stopLoggingFromUi);
+
+[speedSourceInput, updateRateInput, dampingEnabledInput, dampingTauInput].forEach((el) => {
+  if (!el) return;
+  el.addEventListener("input", markRuntimeInputsDirty);
+  el.addEventListener("change", markRuntimeInputsDirty);
+  el.addEventListener("focus", markRuntimeInputsDirty);
+});
 
 renderWidgetConfig();
 renderPhoneRowSelectors();

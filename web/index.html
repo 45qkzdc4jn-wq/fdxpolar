@@ -27,6 +27,17 @@
           Refresh Hz
           <input id="updateRate" type="number" min="0.2" max="10" step="0.1" value="1.0" />
         </label>
+        <label>
+          PT2 Damping
+          <select id="dampingEnabled">
+            <option value="off">Off</option>
+            <option value="on">On</option>
+          </select>
+        </label>
+        <label>
+          PT2 Tau (s)
+          <input id="dampingTau" type="number" min="0" max="30" step="0.1" value="0.0" />
+        </label>
         <button id="applyRuntime">Apply Runtime</button>
       </div>
     </header>

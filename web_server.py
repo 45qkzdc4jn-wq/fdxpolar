@@ -7,7 +7,7 @@ import json
 import threading
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -46,6 +46,34 @@ class CsvStateLogger:
         self.fp.close()
 
 
+class PT2Filter:
+    def __init__(self):
+        self._y1: Optional[float] = None
+        self._y2: Optional[float] = None
+
+    def reset(self):
+        self._y1 = None
+        self._y2 = None
+
+    def apply(self, value: float, dt_s: float, tau_s: float) -> float:
+        x = float(value)
+        if self._y1 is None or self._y2 is None:
+            self._y1 = x
+            self._y2 = x
+            return x
+
+        if tau_s <= 0.0 or dt_s <= 0.0:
+            self._y1 = x
+            self._y2 = x
+            return x
+
+        alpha = dt_s / (tau_s + dt_s)
+        alpha = max(0.0, min(1.0, alpha))
+        self._y1 += alpha * (x - self._y1)
+        self._y2 += alpha * (self._y1 - self._y2)
+        return self._y2
+
+
 class PolarLiveService:
     BASE_CYCLE_HEADERS = {
         b"\x01\x04\x05",  # AWS/AWA
@@ -74,6 +102,8 @@ class PolarLiveService:
         bsp_offset: float,
         depth_scale: float,
         update_rate: float,
+        damping_enabled: bool,
+        damping_tau_s: float,
         csv_log_path: Optional[str],
         log_rate: float,
     ):
@@ -92,6 +122,8 @@ class PolarLiveService:
 
         self.speed_source = speed_source
         self.update_rate = max(update_rate, 0.2)
+        self.damping_enabled = bool(damping_enabled)
+        self.damping_tau_s = max(float(damping_tau_s), 0.0)
         self.log_rate = float(log_rate)
 
         self.decoder = FdxMiniDecoder(bsp_scale=bsp_scale, bsp_offset=bsp_offset, depth_scale=depth_scale)
@@ -103,6 +135,15 @@ class PolarLiveService:
         self.csv_logger = CsvStateLogger(csv_log_path) if csv_log_path else None
         self._cycle_seen_headers: set[bytes] = set()
         self._cycle_required_headers: set[bytes] = set(self.BASE_CYCLE_HEADERS)
+        self._damping_last_ts: Optional[float] = None
+        self._pt2_filters = {
+            "tbs_kn": PT2Filter(),
+            "polar_percent": PT2Filter(),
+            "actual_vmg_kn": PT2Filter(),
+            "target_twa_deg": PT2Filter(),
+            "target_speed_kn": PT2Filter(),
+            "target_vmg_kn": PT2Filter(),
+        }
 
         self._seq = 0
         self._state: Dict[str, Any] = {
@@ -110,8 +151,15 @@ class PolarLiveService:
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "speed_source": self.speed_source,
             "update_rate": self.update_rate,
+            "damping_enabled": self.damping_enabled,
+            "damping_tau_s": self.damping_tau_s,
             "frames_seen": {},
         }
+
+    def _reset_damping_filters(self):
+        self._damping_last_ts = None
+        for flt in self._pt2_filters.values():
+            flt.reset()
 
     def _iter_source(self):
         if self.source_mode == "simulate":
@@ -139,6 +187,8 @@ class PolarLiveService:
         payload["updated_at"] = datetime.now(timezone.utc).isoformat()
         payload["speed_source"] = self.speed_source
         payload["update_rate"] = self.update_rate
+        payload["damping_enabled"] = self.damping_enabled
+        payload["damping_tau_s"] = self.damping_tau_s
         payload["frames_seen"] = dict(self.decoder.frames_seen)
 
         # Optional polar fields are always present to simplify client rendering.
@@ -176,11 +226,32 @@ class PolarLiveService:
 
         tws_kn = values.tws * MS_TO_KNOTS
         try:
-            return self.polar.calculate(tws_kn, values.twa, speed)
+            result = self.polar.calculate(tws_kn, values.twa, speed)
+            return self._apply_damping(result)
         except Exception as exc:  # defensive runtime guard
             with self._lock:
                 self._state["last_error"] = str(exc)
             return None
+
+    def _apply_damping(self, result):
+        with self._lock:
+            if not self.damping_enabled:
+                return result
+            tau_s = self.damping_tau_s
+
+            now = time.monotonic()
+            dt_s = 0.0 if self._damping_last_ts is None else max(0.0, now - self._damping_last_ts)
+            self._damping_last_ts = now
+
+            return replace(
+                result,
+                tbs_kn=self._pt2_filters["tbs_kn"].apply(result.tbs_kn, dt_s, tau_s),
+                polar_percent=None if result.polar_percent is None else self._pt2_filters["polar_percent"].apply(result.polar_percent, dt_s, tau_s),
+                actual_vmg_kn=self._pt2_filters["actual_vmg_kn"].apply(result.actual_vmg_kn, dt_s, tau_s),
+                target_twa_deg=self._pt2_filters["target_twa_deg"].apply(result.target_twa_deg, dt_s, tau_s),
+                target_speed_kn=self._pt2_filters["target_speed_kn"].apply(result.target_speed_kn, dt_s, tau_s),
+                target_vmg_kn=self._pt2_filters["target_vmg_kn"].apply(result.target_vmg_kn, dt_s, tau_s),
+            )
 
     def _run(self):
         period = 1.0 / self.update_rate
@@ -280,15 +351,29 @@ class PolarLiveService:
         with self._lock:
             return self._seq
 
-    def update_runtime(self, speed_source: Optional[str], update_rate: Optional[float]):
-        if speed_source in {"bsp", "sog"}:
-            self.speed_source = speed_source
-        if update_rate is not None:
-            self.update_rate = max(float(update_rate), 0.2)
-
+    def update_runtime(
+        self,
+        speed_source: Optional[str],
+        update_rate: Optional[float],
+        damping_enabled: Optional[bool],
+        damping_tau_s: Optional[float],
+    ):
         with self._lock:
+            if speed_source in {"bsp", "sog"}:
+                self.speed_source = speed_source
+            if update_rate is not None:
+                self.update_rate = max(float(update_rate), 0.2)
+            if damping_enabled is not None:
+                self.damping_enabled = bool(damping_enabled)
+                self._reset_damping_filters()
+            if damping_tau_s is not None:
+                self.damping_tau_s = max(float(damping_tau_s), 0.0)
+                self._reset_damping_filters()
+
             self._state["speed_source"] = self.speed_source
             self._state["update_rate"] = self.update_rate
+            self._state["damping_enabled"] = self.damping_enabled
+            self._state["damping_tau_s"] = self.damping_tau_s
 
     def get_logging_state(self) -> Dict[str, Any]:
         with self._lock:
@@ -460,6 +545,8 @@ def create_app(args):
         bsp_offset=args.bsp_offset,
         depth_scale=args.depth_scale,
         update_rate=args.update_rate,
+        damping_enabled=args.damping_enabled,
+        damping_tau_s=args.damping_tau_s,
         csv_log_path=args.csv_log,
         log_rate=args.log_rate,
     )
@@ -515,7 +602,12 @@ def create_app(args):
 
     @app.post("/api/config")
     async def config(payload: Dict[str, Any]):
-        service.update_runtime(payload.get("speed_source"), payload.get("update_rate"))
+        service.update_runtime(
+            payload.get("speed_source"),
+            payload.get("update_rate"),
+            payload.get("damping_enabled"),
+            payload.get("damping_tau_s"),
+        )
         return {"ok": True, "state": service.get_state()}
 
     @app.get("/api/logging")
@@ -591,6 +683,8 @@ def parse_args():
     ap.add_argument("--bsp-offset", type=float, default=0.0)
     ap.add_argument("--depth-scale", type=float, default=0.01)
     ap.add_argument("--update-rate", type=float, default=1.0, help="Dashboard update rate in Hz")
+    ap.add_argument("--damping-enabled", action="store_true", help="Enable PT2 damping for calculated polar values")
+    ap.add_argument("--damping-tau-s", type=float, default=0.0, help="PT2 damping time constant in seconds")
     ap.add_argument("--csv-log", help="Path to CSV log file. If set, values are recorded continuously.")
     ap.add_argument("--log-rate", type=float, default=0.0, help="CSV log rate in Hz. Use 0 for bus/frame rate.")
     ap.add_argument("--playback-speed", type=float, default=1.0, help="Playback speed for simulation")
