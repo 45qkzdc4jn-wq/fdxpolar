@@ -35,11 +35,24 @@ const defaultDashboardLayout = {
   box_height: 190
 };
 
+const defaultRuntimeConfig = {
+  speed_source: "bsp",
+  update_rate: 1.0,
+  damping_enabled: false,
+  damping_tau_s: 0.0
+};
+
+const defaultAppearanceConfig = {
+  theme_mode: "day"
+};
+
 let widgets = structuredClone(defaultWidgets);
 let latestState = {};
 let trend = [];
 let phoneRows = ["tws", "twa", "tbs_kn"];
 let dashboardLayout = { ...defaultDashboardLayout };
+let profileRuntimeConfig = { ...defaultRuntimeConfig };
+let profileAppearanceConfig = { ...defaultAppearanceConfig };
 let layoutSignature = "";
 let currentProfileId = "";
 let currentProfileUpdatedAt = "";
@@ -65,6 +78,7 @@ const gridColumnsInput = document.getElementById("gridColumns");
 const gridRowsInput = document.getElementById("gridRows");
 const boxWidthInput = document.getElementById("boxWidth");
 const boxHeightInput = document.getElementById("boxHeight");
+const themeModeInput = document.getElementById("themeMode");
 const logFileNameInput = document.getElementById("logFileName");
 const logStatus = document.getElementById("logStatus");
 const logStartBtn = document.getElementById("logStart");
@@ -75,6 +89,8 @@ const showControls = new URLSearchParams(window.location.search).get("controls")
 if (!showControls) {
   document.body.classList.add("clean-view");
 }
+
+const THEME_STORAGE_KEY = "fdxpolar.theme_mode";
 
 function isEditingRuntimeInputs() {
   const active = document.activeElement;
@@ -90,6 +106,98 @@ function markRuntimeInputsDirty() {
 
 function clearRuntimeInputsDirty() {
   runtimeInputsDirty = false;
+}
+
+function clampNumber(value, fallback, min, max) {
+  const parsed = Number(value);
+  if (Number.isNaN(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+function normalizeRuntimeConfig(raw) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  const speed = source.speed_source === "sog" ? "sog" : "bsp";
+  return {
+    speed_source: speed,
+    update_rate: clampNumber(source.update_rate, defaultRuntimeConfig.update_rate, 0.2, 10),
+    damping_enabled: Boolean(source.damping_enabled),
+    damping_tau_s: clampNumber(source.damping_tau_s, defaultRuntimeConfig.damping_tau_s, 0, 30)
+  };
+}
+
+function normalizeAppearanceConfig(raw) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  const themeMode = source.theme_mode === "night" ? "night" : "day";
+  return {
+    theme_mode: themeMode
+  };
+}
+
+function normalizeHexColor(value) {
+  const text = String(value || "").trim();
+  return /^#[0-9a-fA-F]{6}$/.test(text) ? text.toLowerCase() : "";
+}
+
+function applyThemeMode(themeMode) {
+  document.body.classList.toggle("theme-night", themeMode === "night");
+}
+
+function saveThemeModeToStorage(themeMode) {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function loadThemeModeFromStorage() {
+  try {
+    const value = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return value === "night" ? "night" : "day";
+  } catch {
+    return "day";
+  }
+}
+
+function collectRuntimeConfigFromInputs() {
+  return normalizeRuntimeConfig({
+    speed_source: speedSourceInput ? speedSourceInput.value : defaultRuntimeConfig.speed_source,
+    update_rate: updateRateInput ? updateRateInput.value : defaultRuntimeConfig.update_rate,
+    damping_enabled: dampingEnabledInput ? dampingEnabledInput.value === "on" : defaultRuntimeConfig.damping_enabled,
+    damping_tau_s: dampingTauInput ? dampingTauInput.value : defaultRuntimeConfig.damping_tau_s
+  });
+}
+
+async function postRuntimeConfig(runtimeConfig) {
+  return fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(runtimeConfig)
+  });
+}
+
+async function getActiveProfileId() {
+  try {
+    const res = await fetch("/api/active-profile");
+    if (!res.ok) return "";
+    const data = await res.json();
+    return typeof data.profile_id === "string" ? data.profile_id : "";
+  } catch {
+    return "";
+  }
+}
+
+async function setActiveProfileId(profileId) {
+  if (!profileId) return;
+  try {
+    await fetch("/api/active-profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile_id: profileId })
+    });
+  } catch {
+    // Keep local selection even if this call fails.
+  }
 }
 
 function fmt(value, decimals = 2) {
@@ -276,19 +384,35 @@ function applyProfileData(profile) {
   widgets = hydrateWidgets(profile.widgets);
   phoneRows = normalizePhoneRows(profile.phone_rows);
   dashboardLayout = normalizeDashboardLayout(profile.dashboard_layout);
+  profileRuntimeConfig = normalizeRuntimeConfig(profile.runtime_config);
+  profileAppearanceConfig = normalizeAppearanceConfig(profile.appearance_config);
   renderWidgetConfig();
   renderPhoneRowSelectors();
   renderLayoutControls();
+  if (themeModeInput) {
+    themeModeInput.value = profileAppearanceConfig.theme_mode;
+  }
+  applyThemeMode(profileAppearanceConfig.theme_mode);
+  saveThemeModeToStorage(profileAppearanceConfig.theme_mode);
+  clearRuntimeInputsDirty();
+  syncRuntimeInputsFromState(profileRuntimeConfig);
   renderDashboard();
   currentProfileUpdatedAt = profile.updated_at || "";
 }
 
 function getProfilePayload() {
+  const widgetsWithColor = widgets.map((w) => ({
+    ...w,
+    value_color: normalizeHexColor(w.value_color)
+  }));
+
   return {
     name: profileName.value.trim() || "Unnamed",
-    widgets,
+    widgets: widgetsWithColor,
     phone_rows: phoneRows,
-    dashboard_layout: dashboardLayout
+    dashboard_layout: dashboardLayout,
+    runtime_config: profileRuntimeConfig,
+    appearance_config: profileAppearanceConfig
   };
 }
 
@@ -370,6 +494,7 @@ function renderWidgetCard(w) {
     const title = w.unit ? `${w.label} (${w.unit})` : w.label;
     const rawValue = latestState[w.key];
     let metricText = typeof rawValue === "string" ? rawValue : fmt(rawValue);
+    const valueColor = normalizeHexColor(w.value_color);
 
     if (w.key === "polar_percent") {
       metricText = fmt(latestState[w.key], 1);
@@ -391,13 +516,13 @@ function renderWidgetCard(w) {
       metricText = fmt(latestState[w.key], 5);
     }
 
-    return { title, metric: metricText, sub: "" };
+    return { title, metric: metricText, sub: "", valueColor };
   }
 
   if (w.type === "text") {
     const frames = latestState.frames_seen || {};
     const text = Object.entries(frames).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}:${v}`).join("  ") || "-";
-    return { title: "Frame Health", metric: text, sub: "Top frame counters" };
+    return { title: "Frame Health", metric: text, sub: "Top frame counters", valueColor: normalizeHexColor(w.value_color) };
   }
 
   if (w.type === "trend") {
@@ -453,7 +578,8 @@ function renderDashboard() {
     if (model.trendSvg !== undefined) {
       card.innerHTML = `<h3>${model.title}</h3>${model.trendSvg}<div class="sub">${model.sub}</div>`;
     } else {
-      card.innerHTML = `<h3>${model.title}</h3><div class="metric">${model.metric}</div><div class="sub">${model.sub || ""}</div>`;
+      const metricStyle = model.valueColor ? ` style="color:${model.valueColor}"` : "";
+      card.innerHTML = `<h3>${model.title}</h3><div class="metric"${metricStyle}>${model.metric}</div><div class="sub">${model.sub || ""}</div>`;
     }
   });
 }
@@ -497,6 +623,19 @@ function renderWidgetConfig() {
       scheduleProfileAutosave();
     });
     row.querySelector(".widget-label").textContent = w.label;
+    const colorPicker = row.querySelector(".widget-color");
+    if (colorPicker) {
+      colorPicker.value = normalizeHexColor(w.value_color) || "#0369a1";
+      colorPicker.addEventListener("input", () => {
+        widgets[idx].value_color = normalizeHexColor(colorPicker.value);
+        renderDashboard();
+      });
+      colorPicker.addEventListener("change", () => {
+        widgets[idx].value_color = normalizeHexColor(colorPicker.value);
+        renderDashboard();
+        scheduleProfileAutosave();
+      });
+    }
     row.querySelector(".up").addEventListener("click", () => moveWidget(idx, -1));
     row.querySelector(".down").addEventListener("click", () => moveWidget(idx, 1));
     widgetConfig.appendChild(row);
@@ -529,16 +668,29 @@ async function loadProfiles(preferredId = "") {
     currentProfileId = "";
     currentProfileUpdatedAt = "";
     dashboardLayout = { ...defaultDashboardLayout };
+    profileRuntimeConfig = { ...defaultRuntimeConfig };
+    profileAppearanceConfig = { ...defaultAppearanceConfig };
+    clearRuntimeInputsDirty();
+    syncRuntimeInputsFromState(profileRuntimeConfig);
+    if (themeModeInput) {
+      themeModeInput.value = profileAppearanceConfig.theme_mode;
+    }
+    applyThemeMode(profileAppearanceConfig.theme_mode);
     renderLayoutControls();
     renderDashboard();
     return;
   }
 
-  const selectedId = preferredId && data.some((p) => p.id === preferredId)
-    ? preferredId
+  let resolvedPreferredId = preferredId;
+  if (!resolvedPreferredId) {
+    resolvedPreferredId = await getActiveProfileId();
+  }
+
+  const selectedId = resolvedPreferredId && data.some((p) => p.id === resolvedPreferredId)
+    ? resolvedPreferredId
     : data[0].id;
   profileSelect.value = selectedId;
-  await applyProfile(selectedId);
+  await applyProfile(selectedId, false);
 
   if (!showControls && !profileSyncTimer) {
     profileSyncTimer = window.setInterval(() => {
@@ -547,11 +699,27 @@ async function loadProfiles(preferredId = "") {
   }
 }
 
-async function applyProfile(id) {
+async function applyProfile(id, persistSelection = true) {
   const res = await fetch(`/api/profiles/${id}`);
   const profile = await res.json();
   applyProfileData(profile);
   currentProfileId = id;
+
+  try {
+    const response = await postRuntimeConfig(profileRuntimeConfig);
+    if (response.ok) {
+      const payload = await response.json();
+      if (payload && payload.state) {
+        syncRuntimeInputsFromState(payload.state);
+      }
+    }
+  } catch {
+    // Leave local control values intact if runtime update endpoint is unavailable.
+  }
+
+  if (persistSelection) {
+    await setActiveProfileId(id);
+  }
 }
 
 async function saveProfile() {
@@ -621,22 +789,14 @@ async function deleteProfile() {
 }
 
 async function applyRuntimeConfig() {
-  const speedSource = speedSourceInput ? speedSourceInput.value : "bsp";
-  const updateRate = Number(updateRateInput ? updateRateInput.value : "1");
-  const dampingEnabled = dampingEnabledInput ? dampingEnabledInput.value === "on" : false;
-  const dampingTau = Number(dampingTauInput ? dampingTauInput.value : "0");
+  const runtimeConfig = collectRuntimeConfigFromInputs();
+  const speedSource = runtimeConfig.speed_source;
+  const updateRate = runtimeConfig.update_rate;
+  const dampingEnabled = runtimeConfig.damping_enabled;
+  const dampingTau = runtimeConfig.damping_tau_s;
 
   try {
-    const response = await fetch("/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        speed_source: speedSource,
-        update_rate: updateRate,
-        damping_enabled: dampingEnabled,
-        damping_tau_s: dampingTau
-      })
-    });
+    const response = await postRuntimeConfig(runtimeConfig);
     if (!response.ok) {
       const detail = await parseErrorResponse(response);
       showToast(`Runtime update failed: ${detail}`, "err");
@@ -644,9 +804,14 @@ async function applyRuntimeConfig() {
     }
 
     const payload = await response.json();
+    profileRuntimeConfig = normalizeRuntimeConfig(runtimeConfig);
     clearRuntimeInputsDirty();
     if (payload && payload.state) {
       syncRuntimeInputsFromState(payload.state);
+    }
+
+    if (showControls && profileSelect.value) {
+      scheduleProfileAutosave();
     }
 
     showToast(
@@ -742,8 +907,17 @@ function connectWs() {
 
 document.getElementById("loadProfile").addEventListener("click", async () => {
   const id = profileSelect.value;
-  if (id) await applyProfile(id);
+  if (id) await applyProfile(id, true);
 });
+
+if (profileSelect) {
+  profileSelect.addEventListener("change", async () => {
+    const id = profileSelect.value;
+    if (id) {
+      await applyProfile(id, true);
+    }
+  });
+}
 
 document.getElementById("newProfile").addEventListener("click", () => {
   profileSelect.value = "";
@@ -751,6 +925,14 @@ document.getElementById("newProfile").addEventListener("click", () => {
   widgets = structuredClone(defaultWidgets);
   phoneRows = ["tws", "twa", "tbs_kn"];
   dashboardLayout = { ...defaultDashboardLayout };
+  profileRuntimeConfig = { ...defaultRuntimeConfig };
+  profileAppearanceConfig = { ...defaultAppearanceConfig };
+  if (themeModeInput) {
+    themeModeInput.value = profileAppearanceConfig.theme_mode;
+  }
+  applyThemeMode(profileAppearanceConfig.theme_mode);
+  clearRuntimeInputsDirty();
+  syncRuntimeInputsFromState(profileRuntimeConfig);
   currentProfileId = "";
   currentProfileUpdatedAt = "";
   renderWidgetConfig();
@@ -771,6 +953,18 @@ if (logStopBtn) logStopBtn.addEventListener("click", stopLoggingFromUi);
   el.addEventListener("change", markRuntimeInputsDirty);
   el.addEventListener("focus", markRuntimeInputsDirty);
 });
+
+if (themeModeInput) {
+  themeModeInput.addEventListener("change", () => {
+    profileAppearanceConfig = normalizeAppearanceConfig({ theme_mode: themeModeInput.value });
+    applyThemeMode(profileAppearanceConfig.theme_mode);
+    saveThemeModeToStorage(profileAppearanceConfig.theme_mode);
+    scheduleProfileAutosave();
+    renderDashboard();
+  });
+}
+
+applyThemeMode(loadThemeModeFromStorage());
 
 renderWidgetConfig();
 renderPhoneRowSelectors();

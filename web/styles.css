@@ -9,6 +9,24 @@
   --line: #dbe4ee;
 }
 
+body.theme-night {
+  --bg: #08111f;
+  --card: #101c2f;
+  --ink: #e6edf7;
+  --ink-soft: #9fb4cf;
+  --accent: #58c5d6;
+  --accent-2: #6dc2ff;
+  --warn: #ff8b8b;
+  --line: #223754;
+}
+
+body.theme-night {
+  background:
+    radial-gradient(circle at 12% 6%, #11314d 0%, transparent 44%),
+    radial-gradient(circle at 92% 12%, #1a2b45 0%, transparent 38%),
+    var(--bg);
+}
+
 * { box-sizing: border-box; }
 body {
   margin: 0;
@@ -30,6 +48,10 @@ body {
   position: sticky;
   top: 0;
   z-index: 10;
+}
+
+body.theme-night .topbar {
+  background: linear-gradient(120deg, #10243a, #0f1d31);
 }
 
 h1 {
@@ -94,6 +116,14 @@ input, select, button {
   background: #fff;
 }
 
+body.theme-night input,
+body.theme-night select,
+body.theme-night button {
+  border-color: #34506f;
+  background: #0c182b;
+  color: var(--ink);
+}
+
 button {
   cursor: pointer;
 }
@@ -112,6 +142,7 @@ button.danger {
   align-items: center;
   gap: 0.55rem;
   margin: 0.35rem 0;
+  flex-wrap: wrap;
 }
 
 .widget-label {
@@ -120,6 +151,19 @@ button.danger {
 
 button.small {
   padding: 0.2rem 0.45rem;
+}
+
+.widget-color-wrap {
+  font-size: 0.8rem;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.widget-color {
+  width: 2.2rem;
+  height: 1.4rem;
+  padding: 0.1rem;
 }
 
 .dashboard {
@@ -135,6 +179,10 @@ button.small {
   padding: 0.75rem;
   box-shadow: 0 5px 20px rgba(14, 101, 129, 0.08);
   overflow: hidden;
+}
+
+body.theme-night .card {
+  box-shadow: 0 8px 24px rgba(1, 8, 20, 0.5);
 }
 
 .card h3 {
@@ -200,6 +248,10 @@ button.small {
   transition: opacity 160ms ease, transform 160ms ease;
 }
 
+body.theme-night .toast {
+  background: #0f1d31;
+}
+
 .toast.show {
   opacity: 1;
   transform: translateY(0);
@@ -229,6 +281,11 @@ body.clean-view .topbar {
   border: 1px solid #b7c9db;
   background: rgba(255, 255, 255, 0.85);
   backdrop-filter: blur(4px);
+}
+
+body.clean-view.theme-night .topbar {
+  border-color: #315074;
+  background: rgba(12, 24, 43, 0.88);
 }
 
 body.clean-view h1 {

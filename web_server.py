@@ -416,6 +416,38 @@ class ProfileStore:
         "box_width": 320,
         "box_height": 190,
     }
+    DEFAULT_RUNTIME_CONFIG = {
+        "speed_source": "bsp",
+        "update_rate": 1.0,
+        "damping_enabled": False,
+        "damping_tau_s": 0.0,
+    }
+    DEFAULT_APPEARANCE_CONFIG = {
+        "theme_mode": "day",
+    }
+
+    @staticmethod
+    def _normalize_runtime_config(raw: Any) -> Dict[str, Any]:
+        source = raw if isinstance(raw, dict) else {}
+        speed_source = str(source.get("speed_source", ProfileStore.DEFAULT_RUNTIME_CONFIG["speed_source"]))
+        if speed_source not in {"bsp", "sog"}:
+            speed_source = ProfileStore.DEFAULT_RUNTIME_CONFIG["speed_source"]
+        return {
+            "speed_source": speed_source,
+            "update_rate": max(float(source.get("update_rate", ProfileStore.DEFAULT_RUNTIME_CONFIG["update_rate"])), 0.2),
+            "damping_enabled": bool(source.get("damping_enabled", ProfileStore.DEFAULT_RUNTIME_CONFIG["damping_enabled"])),
+            "damping_tau_s": max(float(source.get("damping_tau_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["damping_tau_s"])), 0.0),
+        }
+
+    @staticmethod
+    def _normalize_appearance_config(raw: Any) -> Dict[str, Any]:
+        source = raw if isinstance(raw, dict) else {}
+        theme_mode = str(source.get("theme_mode", ProfileStore.DEFAULT_APPEARANCE_CONFIG["theme_mode"]))
+        if theme_mode not in {"day", "night"}:
+            theme_mode = ProfileStore.DEFAULT_APPEARANCE_CONFIG["theme_mode"]
+        return {
+            "theme_mode": theme_mode,
+        }
 
     def __init__(self, path: Path):
         self.path = path
@@ -426,9 +458,14 @@ class ProfileStore:
 
     def _read(self) -> Dict[str, Any]:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if "profiles" not in data or not isinstance(data.get("profiles"), list):
+                data["profiles"] = []
+            if "active_profile_id" not in data:
+                data["active_profile_id"] = None
+            return data
         except Exception:
-            return {"profiles": []}
+            return {"profiles": [], "active_profile_id": None}
 
     def _write(self, data: Dict[str, Any]):
         self.path.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -450,11 +487,15 @@ class ProfileStore:
         with self._lock:
             data = self._read()
             dashboard_layout = payload.get("dashboard_layout", self.DEFAULT_DASHBOARD_LAYOUT)
+            runtime_config = self._normalize_runtime_config(payload.get("runtime_config", self.DEFAULT_RUNTIME_CONFIG))
+            appearance_config = self._normalize_appearance_config(payload.get("appearance_config", self.DEFAULT_APPEARANCE_CONFIG))
             profile = {
                 "id": uuid.uuid4().hex[:10],
                 "name": payload.get("name", "Unnamed"),
                 "widgets": payload.get("widgets", []),
                 "phone_rows": payload.get("phone_rows", ["tws", "twa", "polar_percent"]),
+                "runtime_config": runtime_config,
+                "appearance_config": appearance_config,
                 "dashboard_layout": {
                     "columns": int(dashboard_layout.get("columns", self.DEFAULT_DASHBOARD_LAYOUT["columns"])),
                     "rows": int(dashboard_layout.get("rows", self.DEFAULT_DASHBOARD_LAYOUT["rows"])),
@@ -465,6 +506,8 @@ class ProfileStore:
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
             data.setdefault("profiles", []).append(profile)
+            if not data.get("active_profile_id"):
+                data["active_profile_id"] = profile["id"]
             self._write(data)
             return profile
 
@@ -476,6 +519,15 @@ class ProfileStore:
                     profile["name"] = payload.get("name", profile.get("name", "Unnamed"))
                     profile["widgets"] = payload.get("widgets", profile.get("widgets", []))
                     profile["phone_rows"] = payload.get("phone_rows", profile.get("phone_rows", ["tws", "twa", "polar_percent"]))
+                    if "runtime_config" in payload:
+                        profile["runtime_config"] = self._normalize_runtime_config(payload.get("runtime_config"))
+                    elif "runtime_config" not in profile:
+                        profile["runtime_config"] = dict(self.DEFAULT_RUNTIME_CONFIG)
+
+                    if "appearance_config" in payload:
+                        profile["appearance_config"] = self._normalize_appearance_config(payload.get("appearance_config"))
+                    elif "appearance_config" not in profile:
+                        profile["appearance_config"] = dict(self.DEFAULT_APPEARANCE_CONFIG)
                     current_layout = profile.get("dashboard_layout", self.DEFAULT_DASHBOARD_LAYOUT)
                     if "dashboard_layout" in payload and isinstance(payload.get("dashboard_layout"), dict):
                         new_layout = payload.get("dashboard_layout", {})
@@ -499,6 +551,29 @@ class ProfileStore:
             data["profiles"] = [p for p in data.get("profiles", []) if p["id"] != profile_id]
             if len(data["profiles"]) == before:
                 return False
+
+            if data.get("active_profile_id") == profile_id:
+                data["active_profile_id"] = data["profiles"][0]["id"] if data["profiles"] else None
+            self._write(data)
+            return True
+
+    def get_active_profile_id(self) -> Optional[str]:
+        with self._lock:
+            data = self._read()
+            profile_id = data.get("active_profile_id")
+            if not profile_id:
+                return None
+            if any(p.get("id") == profile_id for p in data.get("profiles", [])):
+                return profile_id
+            return None
+
+    def set_active_profile_id(self, profile_id: str) -> bool:
+        with self._lock:
+            data = self._read()
+            exists = any(p.get("id") == profile_id for p in data.get("profiles", []))
+            if not exists:
+                return False
+            data["active_profile_id"] = profile_id
             self._write(data)
             return True
 
@@ -630,6 +705,19 @@ def create_app(args):
     @app.get("/api/profiles")
     async def profiles():
         return profile_store.list()
+
+    @app.get("/api/active-profile")
+    async def active_profile():
+        return {"profile_id": profile_store.get_active_profile_id()}
+
+    @app.post("/api/active-profile")
+    async def set_active_profile(payload: Dict[str, Any]):
+        profile_id = str(payload.get("profile_id", "")).strip()
+        if not profile_id:
+            raise HTTPException(status_code=400, detail="profile_id is required")
+        if not profile_store.set_active_profile_id(profile_id):
+            raise HTTPException(status_code=404, detail="profile not found")
+        return {"ok": True, "profile_id": profile_id}
 
     @app.get("/api/profiles/{profile_id}")
     async def get_profile(profile_id: str):

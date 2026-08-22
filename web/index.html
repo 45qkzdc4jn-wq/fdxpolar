@@ -100,6 +100,18 @@
           </label>
         </div>
 
+        <h2>Appearance</h2>
+        <p>Choose theme and value colors for better readability day and night.</p>
+        <div class="row-selectors">
+          <label>
+            Theme
+            <select id="themeMode">
+              <option value="day">Day</option>
+              <option value="night">Night</option>
+            </select>
+          </label>
+        </div>
+
         <h2>CSV Logging</h2>
         <p>Start/stop CSV logging and choose output file name.</p>
         <div class="row">
@@ -124,6 +136,7 @@
       <div class="widget-row">
         <input type="checkbox" class="widget-enabled" />
         <span class="widget-label"></span>
+        <label class="widget-color-wrap">Color <input type="color" class="widget-color" value="#0369a1" /></label>
         <button class="small up">Up</button>
         <button class="small down">Down</button>
       </div>
