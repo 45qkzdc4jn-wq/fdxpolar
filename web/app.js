@@ -28,11 +28,25 @@ const defaultWidgets = [
   { key: "frames_seen", label: "Frame Health", type: "text", enabled: false }
 ];
 
+const defaultDashboardLayout = {
+  columns: 0,
+  rows: 0,
+  box_width: 320,
+  box_height: 190
+};
+
 let widgets = structuredClone(defaultWidgets);
 let latestState = {};
 let trend = [];
 let phoneRows = ["tws", "twa", "tbs_kn"];
+let dashboardLayout = { ...defaultDashboardLayout };
 let layoutSignature = "";
+let currentProfileId = "";
+let currentProfileUpdatedAt = "";
+let profileAutosaveTimer = null;
+let profileAutosaveInFlight = false;
+let profileAutosavePending = false;
+let profileSyncTimer = null;
 
 const dashboard = document.getElementById("dashboard");
 const widgetConfig = document.getElementById("widgetConfig");
@@ -42,6 +56,10 @@ const profileName = document.getElementById("profileName");
 const phoneRow1 = document.getElementById("phoneRow1");
 const phoneRow2 = document.getElementById("phoneRow2");
 const phoneRow3 = document.getElementById("phoneRow3");
+const gridColumnsInput = document.getElementById("gridColumns");
+const gridRowsInput = document.getElementById("gridRows");
+const boxWidthInput = document.getElementById("boxWidth");
+const boxHeightInput = document.getElementById("boxHeight");
 const logFileNameInput = document.getElementById("logFileName");
 const logStatus = document.getElementById("logStatus");
 const logStartBtn = document.getElementById("logStart");
@@ -139,6 +157,167 @@ function normalizePhoneRows(rows) {
   });
 }
 
+function clampInt(value, fallback, min, max) {
+  const parsed = Number.parseInt(String(value), 10);
+  if (Number.isNaN(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+function normalizeDashboardLayout(layout) {
+  const source = layout && typeof layout === "object" ? layout : {};
+  return {
+    columns: clampInt(source.columns, defaultDashboardLayout.columns, 0, 8),
+    rows: clampInt(source.rows, defaultDashboardLayout.rows, 0, 12),
+    box_width: clampInt(source.box_width, defaultDashboardLayout.box_width, 180, 1200),
+    box_height: clampInt(source.box_height, defaultDashboardLayout.box_height, 120, 800)
+  };
+}
+
+function applyDashboardLayoutStyles() {
+  if (isPhonePortraitClean()) {
+    dashboard.style.gridTemplateColumns = "";
+    dashboard.style.gridTemplateRows = "";
+    dashboard.style.gridAutoRows = "";
+    Array.from(dashboard.children).forEach((card) => {
+      card.style.minHeight = "";
+    });
+    return;
+  }
+
+  const columns = dashboardLayout.columns;
+  const rows = dashboardLayout.rows;
+  const boxWidth = dashboardLayout.box_width;
+  const boxHeight = dashboardLayout.box_height;
+
+  dashboard.style.gridTemplateColumns = columns > 0
+    ? `repeat(${columns}, minmax(${boxWidth}px, 1fr))`
+    : `repeat(auto-fit, minmax(${boxWidth}px, 1fr))`;
+  dashboard.style.gridTemplateRows = rows > 0 ? `repeat(${rows}, minmax(${boxHeight}px, auto))` : "";
+  dashboard.style.gridAutoRows = `minmax(${boxHeight}px, auto)`;
+
+  Array.from(dashboard.children).forEach((card) => {
+    card.style.minHeight = `${boxHeight}px`;
+  });
+}
+
+function renderLayoutControls() {
+  if (!gridColumnsInput || !gridRowsInput || !boxWidthInput || !boxHeightInput) return;
+
+  gridColumnsInput.value = String(dashboardLayout.columns);
+  gridRowsInput.value = String(dashboardLayout.rows);
+  boxWidthInput.value = String(dashboardLayout.box_width);
+  boxHeightInput.value = String(dashboardLayout.box_height);
+
+  const onLayoutChange = () => {
+    dashboardLayout = normalizeDashboardLayout({
+      columns: gridColumnsInput.value,
+      rows: gridRowsInput.value,
+      box_width: boxWidthInput.value,
+      box_height: boxHeightInput.value
+    });
+    renderLayoutControls();
+    renderDashboard();
+    scheduleProfileAutosave();
+  };
+
+  gridColumnsInput.onchange = onLayoutChange;
+  gridRowsInput.onchange = onLayoutChange;
+  boxWidthInput.onchange = onLayoutChange;
+  boxHeightInput.onchange = onLayoutChange;
+}
+
+function applyProfileData(profile) {
+  profileName.value = profile.name || "";
+  widgets = hydrateWidgets(profile.widgets);
+  phoneRows = normalizePhoneRows(profile.phone_rows);
+  dashboardLayout = normalizeDashboardLayout(profile.dashboard_layout);
+  renderWidgetConfig();
+  renderPhoneRowSelectors();
+  renderLayoutControls();
+  renderDashboard();
+  currentProfileUpdatedAt = profile.updated_at || "";
+}
+
+function getProfilePayload() {
+  return {
+    name: profileName.value.trim() || "Unnamed",
+    widgets,
+    phone_rows: phoneRows,
+    dashboard_layout: dashboardLayout
+  };
+}
+
+function scheduleProfileAutosave() {
+  if (!showControls) return;
+  const id = profileSelect.value;
+  if (!id) return;
+
+  if (profileAutosaveTimer) {
+    clearTimeout(profileAutosaveTimer);
+  }
+
+  profileAutosaveTimer = window.setTimeout(() => {
+    autoSaveCurrentProfile().catch(() => {
+      showToast("Profile autosave failed: network error", "err");
+    });
+  }, 450);
+}
+
+async function autoSaveCurrentProfile() {
+  const id = profileSelect.value;
+  if (!id) return;
+
+  if (profileAutosaveInFlight) {
+    profileAutosavePending = true;
+    return;
+  }
+
+  profileAutosaveInFlight = true;
+  try {
+    const response = await fetch(`/api/profiles/${id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(getProfilePayload())
+    });
+    if (!response.ok) {
+      const detail = await parseErrorResponse(response);
+      showToast(`Profile autosave failed: ${detail}`, "err");
+      return;
+    }
+
+    const updatedProfile = await response.json();
+    currentProfileId = id;
+    currentProfileUpdatedAt = updatedProfile.updated_at || currentProfileUpdatedAt;
+  } finally {
+    profileAutosaveInFlight = false;
+    if (profileAutosavePending) {
+      profileAutosavePending = false;
+      scheduleProfileAutosave();
+    }
+  }
+}
+
+async function syncProfileIfChanged() {
+  if (showControls) return;
+  const id = currentProfileId || profileSelect.value;
+  if (!id) return;
+
+  try {
+    const res = await fetch(`/api/profiles/${id}`);
+    if (!res.ok) return;
+    const profile = await res.json();
+    const updatedAt = profile.updated_at || "";
+    if (updatedAt && updatedAt === currentProfileUpdatedAt) {
+      return;
+    }
+
+    applyProfileData(profile);
+    currentProfileId = id;
+  } catch {
+    // Keep last known view; websocket state updates still continue.
+  }
+}
+
 function renderWidgetCard(w) {
   if (!w) return null;
 
@@ -219,6 +398,8 @@ function renderDashboard() {
     layoutSignature = signature;
   }
 
+  applyDashboardLayoutStyles();
+
   activeWidgets.forEach((w, idx) => {
     const card = dashboard.children[idx];
     const model = renderWidgetCard(w);
@@ -254,6 +435,7 @@ function renderPhoneRowSelectors() {
     select.onchange = () => {
       phoneRows[idx] = select.value;
       renderDashboard();
+      scheduleProfileAutosave();
     };
   });
 }
@@ -267,6 +449,7 @@ function renderWidgetConfig() {
     checkbox.addEventListener("change", () => {
       widgets[idx].enabled = checkbox.checked;
       renderDashboard();
+      scheduleProfileAutosave();
     });
     row.querySelector(".widget-label").textContent = w.label;
     row.querySelector(".up").addEventListener("click", () => moveWidget(idx, -1));
@@ -283,9 +466,10 @@ function moveWidget(idx, delta) {
   widgets = copy;
   renderWidgetConfig();
   renderDashboard();
+  scheduleProfileAutosave();
 }
 
-async function loadProfiles() {
+async function loadProfiles(preferredId = "") {
   const res = await fetch("/api/profiles");
   const data = await res.json();
   profileSelect.innerHTML = "";
@@ -295,29 +479,38 @@ async function loadProfiles() {
     opt.textContent = p.name;
     profileSelect.appendChild(opt);
   });
-  if (data.length) {
-    profileSelect.value = data[0].id;
-    await applyProfile(data[0].id);
+
+  if (!data.length) {
+    currentProfileId = "";
+    currentProfileUpdatedAt = "";
+    dashboardLayout = { ...defaultDashboardLayout };
+    renderLayoutControls();
+    renderDashboard();
+    return;
+  }
+
+  const selectedId = preferredId && data.some((p) => p.id === preferredId)
+    ? preferredId
+    : data[0].id;
+  profileSelect.value = selectedId;
+  await applyProfile(selectedId);
+
+  if (!showControls && !profileSyncTimer) {
+    profileSyncTimer = window.setInterval(() => {
+      syncProfileIfChanged().catch(() => {});
+    }, 2000);
   }
 }
 
 async function applyProfile(id) {
   const res = await fetch(`/api/profiles/${id}`);
   const profile = await res.json();
-  profileName.value = profile.name || "";
-  widgets = hydrateWidgets(profile.widgets);
-  phoneRows = normalizePhoneRows(profile.phone_rows);
-  renderWidgetConfig();
-  renderPhoneRowSelectors();
-  renderDashboard();
+  applyProfileData(profile);
+  currentProfileId = id;
 }
 
 async function saveProfile() {
-  const payload = {
-    name: profileName.value.trim() || "Unnamed",
-    widgets,
-    phone_rows: phoneRows
-  };
+  const payload = getProfilePayload();
 
   const id = profileSelect.value;
   try {
@@ -334,8 +527,10 @@ async function saveProfile() {
       }
 
       const newProfile = await created.json();
-      await loadProfiles();
+      await loadProfiles(newProfile.id);
       profileSelect.value = newProfile.id;
+      currentProfileId = newProfile.id;
+      currentProfileUpdatedAt = newProfile.updated_at || currentProfileUpdatedAt;
       showToast(`Profile created: ${payload.name}`, "ok");
       return;
     }
@@ -351,8 +546,11 @@ async function saveProfile() {
       return;
     }
 
-    await loadProfiles();
+    const updatedProfile = await updated.json();
+    await loadProfiles(id);
     profileSelect.value = id;
+    currentProfileId = id;
+    currentProfileUpdatedAt = updatedProfile.updated_at || currentProfileUpdatedAt;
     showToast(`Profile saved: ${payload.name}`, "ok");
   } catch {
     showToast("Profile save failed: network error", "err");
@@ -490,8 +688,12 @@ document.getElementById("newProfile").addEventListener("click", () => {
   profileName.value = "";
   widgets = structuredClone(defaultWidgets);
   phoneRows = ["tws", "twa", "tbs_kn"];
+  dashboardLayout = { ...defaultDashboardLayout };
+  currentProfileId = "";
+  currentProfileUpdatedAt = "";
   renderWidgetConfig();
   renderPhoneRowSelectors();
+  renderLayoutControls();
   renderDashboard();
 });
 
@@ -503,6 +705,7 @@ if (logStopBtn) logStopBtn.addEventListener("click", stopLoggingFromUi);
 
 renderWidgetConfig();
 renderPhoneRowSelectors();
+renderLayoutControls();
 renderDashboard();
 loadProfiles().catch(() => {});
 refreshLoggingStatus().catch(() => {});

@@ -151,9 +151,10 @@ button.small {
   font-size: 2.4rem;
   color: var(--accent-2);
   font-weight: 700;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
 }
 
 .sub {

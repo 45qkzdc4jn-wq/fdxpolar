@@ -325,6 +325,13 @@ class PolarLiveService:
 
 
 class ProfileStore:
+    DEFAULT_DASHBOARD_LAYOUT = {
+        "columns": 0,
+        "rows": 0,
+        "box_width": 320,
+        "box_height": 190,
+    }
+
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.Lock()
@@ -357,11 +364,18 @@ class ProfileStore:
     def create(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             data = self._read()
+            dashboard_layout = payload.get("dashboard_layout", self.DEFAULT_DASHBOARD_LAYOUT)
             profile = {
                 "id": uuid.uuid4().hex[:10],
                 "name": payload.get("name", "Unnamed"),
                 "widgets": payload.get("widgets", []),
                 "phone_rows": payload.get("phone_rows", ["tws", "twa", "polar_percent"]),
+                "dashboard_layout": {
+                    "columns": int(dashboard_layout.get("columns", self.DEFAULT_DASHBOARD_LAYOUT["columns"])),
+                    "rows": int(dashboard_layout.get("rows", self.DEFAULT_DASHBOARD_LAYOUT["rows"])),
+                    "box_width": int(dashboard_layout.get("box_width", self.DEFAULT_DASHBOARD_LAYOUT["box_width"])),
+                    "box_height": int(dashboard_layout.get("box_height", self.DEFAULT_DASHBOARD_LAYOUT["box_height"])),
+                },
                 "created_at": datetime.now(timezone.utc).isoformat(),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
@@ -377,6 +391,17 @@ class ProfileStore:
                     profile["name"] = payload.get("name", profile.get("name", "Unnamed"))
                     profile["widgets"] = payload.get("widgets", profile.get("widgets", []))
                     profile["phone_rows"] = payload.get("phone_rows", profile.get("phone_rows", ["tws", "twa", "polar_percent"]))
+                    current_layout = profile.get("dashboard_layout", self.DEFAULT_DASHBOARD_LAYOUT)
+                    if "dashboard_layout" in payload and isinstance(payload.get("dashboard_layout"), dict):
+                        new_layout = payload.get("dashboard_layout", {})
+                        profile["dashboard_layout"] = {
+                            "columns": int(new_layout.get("columns", current_layout.get("columns", self.DEFAULT_DASHBOARD_LAYOUT["columns"]))),
+                            "rows": int(new_layout.get("rows", current_layout.get("rows", self.DEFAULT_DASHBOARD_LAYOUT["rows"]))),
+                            "box_width": int(new_layout.get("box_width", current_layout.get("box_width", self.DEFAULT_DASHBOARD_LAYOUT["box_width"]))),
+                            "box_height": int(new_layout.get("box_height", current_layout.get("box_height", self.DEFAULT_DASHBOARD_LAYOUT["box_height"]))),
+                        }
+                    elif "dashboard_layout" not in profile:
+                        profile["dashboard_layout"] = dict(self.DEFAULT_DASHBOARD_LAYOUT)
                     profile["updated_at"] = datetime.now(timezone.utc).isoformat()
                     self._write(data)
                     return profile
