@@ -101,6 +101,22 @@ main {
   gap: 0.5rem;
 }
 
+.diag-panel {
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 0.86rem;
+  white-space: pre-wrap;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0.55rem;
+  margin-bottom: 0.7rem;
+  background: rgba(255, 255, 255, 0.55);
+  color: var(--ink-soft);
+}
+
+body.theme-night .diag-panel {
+  background: rgba(16, 28, 47, 0.72);
+}
+
 label {
   display: flex;
   flex-direction: column;

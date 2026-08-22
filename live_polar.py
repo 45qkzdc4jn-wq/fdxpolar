@@ -76,7 +76,16 @@ def iter_log_bytes(path: str, direction: str = 'NX2->PC') -> Iterable[int]:
                 yield int(m.group(1), 16)
 """
 
-def iter_serial_bytes(port: str, initial_baud: int, fdx_baud: int, send_fdx_request: bool) -> Iterable[int]:
+def iter_serial_bytes(
+    port: str,
+    initial_baud: int,
+    fdx_baud: int,
+    send_fdx_request: bool,
+    wait_for_initial_stream: bool = True,
+    initial_stream_timeout_s: float = 3.0,
+    initial_stream_min_bytes: int = 12,
+    yield_timeouts: bool = False,
+) -> Iterable[Optional[int]]:
     try:
         import serial
     except ImportError as exc:
@@ -84,6 +93,14 @@ def iter_serial_bytes(port: str, initial_baud: int, fdx_baud: int, send_fdx_requ
 
     ser = serial.Serial(port=port, baudrate=initial_baud, timeout=0.2)
     try:
+        if wait_for_initial_stream and initial_stream_timeout_s > 0 and initial_stream_min_bytes > 0:
+            deadline = time.time() + float(initial_stream_timeout_s)
+            seen = 0
+            while time.time() < deadline and seen < int(initial_stream_min_bytes):
+                chunk = ser.read(1)
+                if chunk:
+                    seen += 1
+
         if send_fdx_request:
             # Found in the existing libfdx interface as the NX2 FDX mode request.
             ser.write(b'$PSILFDX,,R\r\n')
@@ -96,6 +113,9 @@ def iter_serial_bytes(port: str, initial_baud: int, fdx_baud: int, send_fdx_requ
             chunk = ser.read(1)
             if chunk:
                 yield chunk[0]
+            elif yield_timeouts:
+                # Heartbeat for callers that need no-data diagnostics.
+                yield None
     finally:
         ser.close()
 
@@ -154,6 +174,9 @@ def main():
     ap.add_argument('--initial-baud', type=int, default=4800)
     ap.add_argument('--fdx-baud', type=int, default=19200)
     ap.add_argument('--no-fdx-request', action='store_true', help='Do not send $PSILFDX,,R at startup')
+    ap.add_argument('--no-initial-stream-wait', action='store_true', help='Do not wait for initial 4800 stream before sending $PSILFDX,,R')
+    ap.add_argument('--initial-stream-timeout-s', type=float, default=3.0, help='Max time to wait for initial 4800 stream activity')
+    ap.add_argument('--initial-stream-min-bytes', type=int, default=12, help='Initial 4800 bytes to observe before sending $PSILFDX,,R')
     ap.add_argument('--simulate-log', help='Use captured still_5.log instead of serial')
     ap.add_argument('--speed-source', choices=['bsp', 'sog'], default='bsp')
     ap.add_argument('--bsp-scale', type=float, default=0.1, help='BSP = raw_byte * scale + offset. Calibrate live.')
@@ -179,6 +202,9 @@ def main():
             initial_baud=args.initial_baud,
             fdx_baud=args.fdx_baud,
             send_fdx_request=not args.no_fdx_request,
+            wait_for_initial_stream=not args.no_initial_stream_wait,
+            initial_stream_timeout_s=args.initial_stream_timeout_s,
+            initial_stream_min_bytes=args.initial_stream_min_bytes,
         )
 
     next_print = 0.0

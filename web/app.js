@@ -79,6 +79,7 @@ const gridRowsInput = document.getElementById("gridRows");
 const boxWidthInput = document.getElementById("boxWidth");
 const boxHeightInput = document.getElementById("boxHeight");
 const themeModeInput = document.getElementById("themeMode");
+const connDiagnostics = document.getElementById("connDiagnostics");
 const logFileNameInput = document.getElementById("logFileName");
 const logStatus = document.getElementById("logStatus");
 const logStartBtn = document.getElementById("logStart");
@@ -140,6 +141,44 @@ function normalizeHexColor(value) {
 
 function applyThemeMode(themeMode) {
   document.body.classList.toggle("theme-night", themeMode === "night");
+}
+
+function buildConnectionDiagnostics(state) {
+  const status = String(state?.status || "unknown");
+  const health = String(state?.serial_health || "unknown");
+  const staleSecs = state?.seconds_since_valid_frame;
+  const err = String(state?.last_error || "");
+  const lines = [];
+
+  lines.push(`Status: ${status}`);
+  lines.push(`Serial health: ${health}${health === "stale" && staleSecs !== undefined && staleSecs !== null ? ` (${staleSecs}s)` : ""}`);
+
+  if (status === "error" && err) {
+    lines.push(`Error: ${err}`);
+    const errLow = err.toLowerCase();
+    if (errLow.includes("no such file") || errLow.includes("cannot open") || errLow.includes("file not found")) {
+      lines.push("Hint: Serial device missing. Check /dev/tty* path and USB adapter.");
+    } else if (errLow.includes("permission denied")) {
+      lines.push("Hint: Permission denied. Add user to dialout/uucp group or run with proper device permissions.");
+    } else if (errLow.includes("resource busy") || errLow.includes("in use")) {
+      lines.push("Hint: Serial port busy. Close other NX2/serial tools using this port.");
+    }
+  } else if (health === "waiting") {
+    lines.push("No serial bytes detected yet. Check port, cable, and NX2 power.");
+  } else if (health === "warming") {
+    lines.push("Warmup in progress after baud switch. Waiting for stable FDX frames.");
+  } else if (health === "stale") {
+    lines.push("No valid NX2 frames recently. Check baud settings (4800/19200), FDX request, and bus activity.");
+  } else if (health === "ok") {
+    lines.push("Serial stream healthy.");
+  }
+
+  return lines.join("\n");
+}
+
+function renderConnectionDiagnostics(state) {
+  if (!connDiagnostics) return;
+  connDiagnostics.textContent = buildConnectionDiagnostics(state || latestState || {});
 }
 
 function saveThemeModeToStorage(themeMode) {
@@ -899,6 +938,23 @@ function connectWs() {
   ws.onmessage = (event) => {
     latestState = JSON.parse(event.data);
     syncRuntimeInputsFromState(latestState);
+
+    const health = String(latestState.serial_health || "ok");
+    const secs = latestState.seconds_since_valid_frame;
+    if (health === "ok") {
+      connLabel.textContent = "Connected";
+    } else if (health === "stale") {
+      connLabel.textContent = `Connected (stale ${secs ?? "?"}s)`;
+    } else if (health === "warming") {
+      connLabel.textContent = "Connected (warming)";
+    } else if (health === "waiting") {
+      connLabel.textContent = "Connected (waiting stream)";
+    } else {
+      connLabel.textContent = `Connected (${health})`;
+    }
+
+    renderConnectionDiagnostics(latestState);
+
     trend.push(latestState);
     if (trend.length > 240) trend = trend.slice(-240);
     renderDashboard();
@@ -970,6 +1026,7 @@ renderWidgetConfig();
 renderPhoneRowSelectors();
 renderLayoutControls();
 renderDashboard();
+renderConnectionDiagnostics({});
 loadProfiles().catch(() => {});
 refreshLoggingStatus().catch(() => {});
 connectWs();

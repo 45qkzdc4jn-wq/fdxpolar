@@ -95,6 +95,11 @@ class PolarLiveService:
         initial_baud: int,
         fdx_baud: int,
         send_fdx_request: bool,
+        wait_for_initial_stream: bool,
+        initial_stream_timeout_s: float,
+        initial_stream_min_bytes: int,
+        post_switch_warmup_s: float,
+        stream_stale_timeout_s: float,
         simulate_log: Optional[str],
         playback_speed: float,
         speed_source: str,
@@ -117,6 +122,11 @@ class PolarLiveService:
         self.initial_baud = initial_baud
         self.fdx_baud = fdx_baud
         self.send_fdx_request = send_fdx_request
+        self.wait_for_initial_stream = bool(wait_for_initial_stream)
+        self.initial_stream_timeout_s = max(float(initial_stream_timeout_s), 0.0)
+        self.initial_stream_min_bytes = max(int(initial_stream_min_bytes), 0)
+        self.post_switch_warmup_s = max(float(post_switch_warmup_s), 0.0)
+        self.stream_stale_timeout_s = max(float(stream_stale_timeout_s), 0.5)
         self.simulate_log = simulate_log
         self.playback_speed = max(playback_speed, 0.1)
 
@@ -136,6 +146,10 @@ class PolarLiveService:
         self._cycle_seen_headers: set[bytes] = set()
         self._cycle_required_headers: set[bytes] = set(self.BASE_CYCLE_HEADERS)
         self._damping_last_ts: Optional[float] = None
+        self._warmup_until_monotonic: Optional[float] = None
+        self._last_valid_frame_monotonic: Optional[float] = None
+        self._serial_health = "warming" if self.source_mode == "serial" else "ok"
+        self._seconds_since_valid_frame: Optional[float] = None
         self._pt2_filters = {
             "tbs_kn": PT2Filter(),
             "polar_percent": PT2Filter(),
@@ -153,6 +167,8 @@ class PolarLiveService:
             "update_rate": self.update_rate,
             "damping_enabled": self.damping_enabled,
             "damping_tau_s": self.damping_tau_s,
+            "serial_health": self._serial_health,
+            "seconds_since_valid_frame": self._seconds_since_valid_frame,
             "frames_seen": {},
         }
 
@@ -176,6 +192,10 @@ class PolarLiveService:
             initial_baud=self.initial_baud,
             fdx_baud=self.fdx_baud,
             send_fdx_request=self.send_fdx_request,
+            wait_for_initial_stream=self.wait_for_initial_stream,
+            initial_stream_timeout_s=self.initial_stream_timeout_s,
+            initial_stream_min_bytes=self.initial_stream_min_bytes,
+            yield_timeouts=True,
         )
 
     def _snapshot(self, result) -> Dict[str, Any]:
@@ -189,6 +209,8 @@ class PolarLiveService:
         payload["update_rate"] = self.update_rate
         payload["damping_enabled"] = self.damping_enabled
         payload["damping_tau_s"] = self.damping_tau_s
+        payload["serial_health"] = self._serial_health
+        payload["seconds_since_valid_frame"] = self._seconds_since_valid_frame
         payload["frames_seen"] = dict(self.decoder.frames_seen)
 
         # Optional polar fields are always present to simplify client rendering.
@@ -253,6 +275,32 @@ class PolarLiveService:
                 target_vmg_kn=self._pt2_filters["target_vmg_kn"].apply(result.target_vmg_kn, dt_s, tau_s),
             )
 
+    def _set_serial_health(self, now_mono: float, saw_frame: bool) -> bool:
+        prev_health = self._serial_health
+        prev_secs = self._seconds_since_valid_frame
+
+        if self.source_mode != "serial":
+            self._serial_health = "ok"
+            self._seconds_since_valid_frame = 0.0
+            return self._serial_health != prev_health or self._seconds_since_valid_frame != prev_secs
+
+        if saw_frame:
+            self._last_valid_frame_monotonic = now_mono
+            self._serial_health = "ok"
+            self._seconds_since_valid_frame = 0.0
+        elif self._warmup_until_monotonic is not None and now_mono < self._warmup_until_monotonic:
+            self._serial_health = "warming"
+            self._seconds_since_valid_frame = None
+        elif self._last_valid_frame_monotonic is None:
+            self._serial_health = "waiting"
+            self._seconds_since_valid_frame = None
+        else:
+            delta = max(0.0, now_mono - self._last_valid_frame_monotonic)
+            self._seconds_since_valid_frame = round(delta, 2)
+            self._serial_health = "stale" if delta > self.stream_stale_timeout_s else "ok"
+
+        return self._serial_health != prev_health or self._seconds_since_valid_frame != prev_secs
+
     def _run(self):
         period = 1.0 / self.update_rate
         log_period = (1.0 / self.log_rate) if self.log_rate > 0 else None
@@ -261,12 +309,40 @@ class PolarLiveService:
 
         try:
             byte_iter = self._iter_source()
+            if self.source_mode == "serial" and self.post_switch_warmup_s > 0:
+                self._warmup_until_monotonic = time.monotonic() + self.post_switch_warmup_s
+            else:
+                self._warmup_until_monotonic = None
+
             with self._lock:
                 self._state["status"] = "running"
 
             for byte in byte_iter:
                 if self._stop.is_set():
                     break
+
+                now_mono = time.monotonic()
+                if byte is None:
+                    health_changed = self._set_serial_health(now_mono, saw_frame=False)
+                    if health_changed:
+                        with self._lock:
+                            self._seq += 1
+                            self._state["seq"] = self._seq
+                            self._state["serial_health"] = self._serial_health
+                            self._state["seconds_since_valid_frame"] = self._seconds_since_valid_frame
+                            self._state["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    continue
+
+                if self._warmup_until_monotonic is not None and now_mono < self._warmup_until_monotonic:
+                    health_changed = self._set_serial_health(now_mono, saw_frame=False)
+                    if health_changed:
+                        with self._lock:
+                            self._seq += 1
+                            self._state["seq"] = self._seq
+                            self._state["serial_health"] = self._serial_health
+                            self._state["seconds_since_valid_frame"] = self._seconds_since_valid_frame
+                            self._state["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    continue
 
                 saw_frame = False
                 for frame in self.assembler.feed(byte):
@@ -280,7 +356,17 @@ class PolarLiveService:
                         self._cycle_required_headers.add(hdr)
 
                 if not saw_frame:
+                    health_changed = self._set_serial_health(now_mono, saw_frame=False)
+                    if health_changed:
+                        with self._lock:
+                            self._seq += 1
+                            self._state["seq"] = self._seq
+                            self._state["serial_health"] = self._serial_health
+                            self._state["seconds_since_valid_frame"] = self._seconds_since_valid_frame
+                            self._state["updated_at"] = datetime.now(timezone.utc).isoformat()
                     continue
+
+                self._set_serial_health(now_mono, saw_frame=True)
 
                 result = self._calculate_polar_result()
 
@@ -613,6 +699,11 @@ def create_app(args):
         initial_baud=args.initial_baud,
         fdx_baud=args.fdx_baud,
         send_fdx_request=not args.no_fdx_request,
+        wait_for_initial_stream=not args.no_initial_stream_wait,
+        initial_stream_timeout_s=args.initial_stream_timeout_s,
+        initial_stream_min_bytes=args.initial_stream_min_bytes,
+        post_switch_warmup_s=args.post_switch_warmup_s,
+        stream_stale_timeout_s=args.stream_stale_timeout_s,
         simulate_log=args.simulate_log,
         playback_speed=args.playback_speed,
         speed_source=args.speed_source,
@@ -765,6 +856,11 @@ def parse_args():
     ap.add_argument("--initial-baud", type=int, default=4800)
     ap.add_argument("--fdx-baud", type=int, default=19200)
     ap.add_argument("--no-fdx-request", action="store_true", help="Do not send $PSILFDX,,R at startup")
+    ap.add_argument("--no-initial-stream-wait", action="store_true", help="Do not wait for initial 4800 stream before sending $PSILFDX,,R")
+    ap.add_argument("--initial-stream-timeout-s", type=float, default=3.0, help="Max time to wait for initial 4800 stream activity")
+    ap.add_argument("--initial-stream-min-bytes", type=int, default=12, help="Initial 4800 bytes to observe before sending $PSILFDX,,R")
+    ap.add_argument("--post-switch-warmup-s", type=float, default=0.8, help="Ignore serial bytes for this long after switching to FDX baud")
+    ap.add_argument("--stream-stale-timeout-s", type=float, default=2.5, help="Mark stream stale after this many seconds without a valid frame")
     ap.add_argument("--simulate-log", help="Use captured log instead of serial")
     ap.add_argument("--speed-source", choices=["bsp", "sog"], default="bsp")
     ap.add_argument("--bsp-scale", type=float, default=0.1)
