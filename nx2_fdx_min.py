@@ -13,6 +13,7 @@ def snapshot(self):
     return d
 
 import json
+import time
 
 class SailLogger:
 
@@ -89,6 +90,12 @@ class Nx2Values:
 
     gps_time: Optional[str] = None
 
+    sog_timestamp: Optional[float] = None
+
+    gps_pos_timestamp: Optional[float] = None
+
+    gps_time_timestamp: Optional[float] = None
+
     #
     # Miljö
     #
@@ -156,6 +163,7 @@ class FdxMiniDecoder:
                 self.values.cog = None
             else:
                 self.values.sog = sog_raw * 0.01
+                self.values.sog_timestamp = time.monotonic()
                 cog_raw = body[3]
             if cog_raw == 0xFF:
                 self.values.cog = None
@@ -186,12 +194,14 @@ class FdxMiniDecoder:
                 self.values.lon_raw = lon_deg * 60000 + lon_min_x1000
                 self.values.lat = lat_deg + (lat_min_x1000 / 60000.0)
                 self.values.lon = lon_deg + (lon_min_x1000 / 60000.0)
+                self.values.gps_pos_timestamp = time.monotonic()
 
         elif header == b'\x24\x07\x23' and len(body) >= 8:
             # Time bytes are stable in captures and map cleanly to HH:MM:SS.
             hh, mm, ss = body[0], body[1], body[2]
             if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
                 self.values.gps_time = f"{hh:02d}:{mm:02d}:{ss:02d}"
+                self.values.gps_time_timestamp = time.monotonic()
 
         """
         elif header == b'\x07\x03\x04' and len(body) >= 4:

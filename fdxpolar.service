@@ -1,0 +1,21 @@
+# place in /etc/systemd/system and edit path
+# sudo systemctl enable fdxpolar.service
+# sudo systemctl start fdxpolar.service
+[Unit]
+Description=start fdx polar read and webserver
+After=network.target
+
+[Service]
+Type=simple
+User=sail-data
+# access without root:
+Group=dialout
+WorkingDirectory=/<path>/fdxpolar-main
+# om python3 i venv:
+ExecStart=/<path>/fdxpolar-main/.venv/bin/python3 -u web_server.py --port /dev/ttyUSB0 --polar polar/polar.csv --host 0.0.0.0 --http-port 8000
+
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

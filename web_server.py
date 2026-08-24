@@ -75,14 +75,17 @@ class PT2Filter:
 
 
 class PolarLiveService:
+
+    GPS_TIMEOUT_S = 3.0
+
     BASE_CYCLE_HEADERS = {
         b"\x01\x04\x05",  # AWS/AWA
         b"\x12\x04\x16",  # TWS/TWA
-        b"\x21\x04\x25",  # SOG/COG
         b"\x00\x02\x02",  # BSP
         b"\x07\x03\x04",  # DEPTH
     }
     OPTIONAL_CYCLE_HEADERS = {
+        b"\x21\x04\x25",  # SOG/COG
         b"\x20\x08\x28",  # GPS position
         b"\x24\x07\x23",  # GPS time
     }
@@ -144,7 +147,7 @@ class PolarLiveService:
         self._lock = threading.Lock()
         self.csv_logger = CsvStateLogger(csv_log_path) if csv_log_path else None
         self._cycle_seen_headers: set[bytes] = set()
-        self._cycle_required_headers: set[bytes] = set(self.BASE_CYCLE_HEADERS)
+        # self._cycle_required_headers: set[bytes] = set(self.BASE_CYCLE_HEADERS)
         self._damping_last_ts: Optional[float] = None
         self._warmup_until_monotonic: Optional[float] = None
         self._last_valid_frame_monotonic: Optional[float] = None
@@ -239,10 +242,35 @@ class PolarLiveService:
                 }
             )
         return payload
+    
+    def sog_is_valid(self):
+        ts = self.decoder.values.sog_timestamp
+
+        if ts is None:
+            return False
+
+        return (
+        time.monotonic() - ts
+        <= self.GPS_TIMEOUT_S)
 
     def _calculate_polar_result(self):
         values = self.decoder.values
-        speed = values.bsp if self.speed_source == "bsp" else values.sog
+
+        # speed = values.bsp if self.speed_source == "bsp" else values.sog
+        if self.speed_source == "sog":
+
+            if self.sog_is_valid():
+                speed = values.sog
+                active_source = "sog"
+
+            else:
+                speed = values.bsp
+                active_source = "bsp"
+
+        else:
+            speed = values.bsp
+            active_source = "bsp"
+
         if values.tws is None or values.twa is None or speed is None:
             return None
 
@@ -352,8 +380,8 @@ class PolarLiveService:
                     self._cycle_seen_headers.add(hdr)
 
                     # If optional data appears on this bus, include it in cycle completeness.
-                    if hdr in self.OPTIONAL_CYCLE_HEADERS:
-                        self._cycle_required_headers.add(hdr)
+                    #if hdr in self.OPTIONAL_CYCLE_HEADERS:
+                    #    self._cycle_required_headers.add(hdr)
 
                 if not saw_frame:
                     health_changed = self._set_serial_health(now_mono, saw_frame=False)
@@ -376,7 +404,8 @@ class PolarLiveService:
                 if logger is not None:
                     if log_period is None:
                         # Default mode: write one row when a full bus-value cycle has been observed.
-                        should_log = self._cycle_required_headers.issubset(self._cycle_seen_headers)
+                        should_log = self.BASE_CYCLE_HEADERS.issubset(self._cycle_seen_headers)
+                        # should_log = self._cycle_required_headers.issubset(self._cycle_seen_headers) 
                     else:
                         should_log = time.time() >= next_log
 
