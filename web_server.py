@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import asyncio
+from concurrent.futures import thread
 import contextlib
 import csv
 import json
@@ -12,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -199,6 +201,7 @@ class PolarLiveService:
             initial_stream_timeout_s=self.initial_stream_timeout_s,
             initial_stream_min_bytes=self.initial_stream_min_bytes,
             yield_timeouts=True,
+            stop_event=self._stop,
         )
 
     def _snapshot(self, result) -> Dict[str, Any]:
@@ -455,8 +458,22 @@ class PolarLiveService:
 
     def stop(self):
         self._stop.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+        thread = self._thread
+
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=3.0)
+
+        if thread is not None and thread.is_alive():
+            with self._lock:
+                self._state["shutdown_warning"] = (
+                    "Reader thread did not stop within 3 seconds"
+                )
+        else:
+            self._thread = None
 
     def get_state(self) -> Dict[str, Any]:
         with self._lock:
@@ -700,13 +717,61 @@ class WsHub:
 
     async def connect(self, ws: WebSocket):
         await ws.accept()
+
+        async with self._lock:
+            self.clients.add(ws)
+
+    async def disconnect(self, ws: WebSocket):
+        async with self._lock:
+            self.clients.discard(ws)
+
+    async def broadcast(self, payload: Dict[str, Any]):
+        async with self._lock:
+            clients = list(self.clients)
+
+        dead = []
+
+        for ws in clients:
+            try:
+                await ws.send_json(payload)
+            except (
+                WebSocketDisconnect,
+                RuntimeError,
+            ):
+                dead.append(ws)
+            except Exception:
+                dead.append(ws)
+
+        if dead:
+            async with self._lock:
+                for ws in dead:
+                    self.clients.discard(ws)
+
+    async def close_all(self):
+        async with self._lock:
+            clients = list(self.clients)
+            self.clients.clear()
+
+        for ws in clients:
+            try:
+                await ws.close(code=1001)
+            except (
+                WebSocketDisconnect,
+                RuntimeError,
+            ):
+                pass
+            except Exception:
+                pass
+
+    async def connect(self, ws: WebSocket):
+        await ws.accept()
         async with self._lock:
             self.clients.add(ws)
 
     async def disconnect(self, ws: WebSocket):
         async with self._lock:
             if ws in self.clients:
-                self.clients.remove(ws)
+                self.clients.discard(ws)
 
     async def broadcast(self, payload: Dict[str, Any]):
         dead = []
@@ -717,8 +782,7 @@ class WsHub:
                 except Exception:
                     dead.append(ws)
             for ws in dead:
-                self.clients.remove(ws)
-
+                self.clients.discard(ws)
 
 def create_app(args):
     service = PolarLiveService(
@@ -749,15 +813,12 @@ def create_app(args):
     web_dir = Path(args.web_dir).resolve()
     profile_store = ProfileStore(Path(args.profile_store).resolve())
     ws_hub = WsHub()
+    
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
 
-    app = FastAPI(title="FDX Polar Dashboard", version="1.0")
-    app.mount("/web", StaticFiles(directory=str(web_dir)), name="web")
-
-    @app.on_event("startup")
-    async def _startup():
         service.start()
 
-        # Create a default profile if none exists yet.
         if not profile_store.list():
             profile_store.create(
                 {
@@ -768,24 +829,59 @@ def create_app(args):
 
         async def publisher_loop():
             last_seq = -1
-            while True:
-                await asyncio.sleep(0.1)
-                state = service.get_state()
-                seq = int(state.get("seq", 0))
-                if seq != last_seq:
-                    await ws_hub.broadcast(state)
-                    last_seq = seq
 
-        app.state.publisher_task = asyncio.create_task(publisher_loop())
+            try:
+                while True:
+                    await asyncio.sleep(0.1)
 
-    @app.on_event("shutdown")
-    async def _shutdown():
-        task = getattr(app.state, "publisher_task", None)
-        if task:
-            task.cancel()
-            with contextlib.suppress(Exception):
-                await task
-        service.stop()
+                    state = service.get_state()
+                    seq = int(state.get("seq", 0))
+
+                    if seq != last_seq:
+                        await ws_hub.broadcast(state)
+                        last_seq = seq
+
+            except asyncio.CancelledError:
+                pass
+
+        app.state.publisher_task = asyncio.create_task(
+            publisher_loop()
+        )
+
+        try:
+            yield
+
+        finally:
+
+            task = getattr(
+                app.state,
+                "publisher_task",
+                None,
+            )
+
+            if task is not None:
+
+                task.cancel()
+
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+            await ws_hub.close_all()
+
+            await asyncio.to_thread(
+                service.stop
+            )
+
+    app = FastAPI(
+        title="FDX Polar Dashboard",
+        version="1.0",
+        lifespan=lifespan,
+    )
+    app.mount("/web", StaticFiles(directory=str(web_dir)), name="web")
+
+
 
     @app.get("/")
     async def root():
@@ -866,12 +962,21 @@ def create_app(args):
     @app.websocket("/ws/live")
     async def ws_live(ws: WebSocket):
         await ws_hub.connect(ws)
+
         try:
             await ws.send_json(service.get_state())
+
             while True:
-                await asyncio.sleep(3600)
+                message = await ws.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+
         except WebSocketDisconnect:
             pass
+
+        except asyncio.CancelledError:
+            pass
+
         finally:
             await ws_hub.disconnect(ws)
 

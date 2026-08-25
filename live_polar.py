@@ -85,6 +85,7 @@ def iter_serial_bytes(
     initial_stream_timeout_s: float = 3.0,
     initial_stream_min_bytes: int = 12,
     yield_timeouts: bool = False,
+    stop_event=None,
 ) -> Iterable[Optional[int]]:
     try:
         import serial
@@ -96,26 +97,44 @@ def iter_serial_bytes(
         if wait_for_initial_stream and initial_stream_timeout_s > 0 and initial_stream_min_bytes > 0:
             deadline = time.time() + float(initial_stream_timeout_s)
             seen = 0
-            while time.time() < deadline and seen < int(initial_stream_min_bytes):
+            while (
+                time.time() < deadline
+                and seen < int(initial_stream_min_bytes)
+                and (stop_event is None or not stop_event.is_set())
+            ):
                 chunk = ser.read(1)
+
                 if chunk:
                     seen += 1
+        if stop_event is not None and stop_event.is_set():
+            return
 
         if send_fdx_request:
             # Found in the existing libfdx interface as the NX2 FDX mode request.
             ser.write(b'$PSILFDX,,R\r\n')
             ser.flush()
-            time.sleep(0.5)
+
+            if stop_event is not None:
+                if stop_event.wait(0.5):
+                    return
+                else:
+                    time.sleep(0.5)
+
         if fdx_baud != initial_baud:
             ser.baudrate = fdx_baud
-            time.sleep(0.2)
-        while True:
+            if stop_event is not None:
+                if stop_event.wait(0.5):
+                    return
+                else:
+                    time.sleep(0.5)
+        while stop_event is None or not stop_event.is_set():
             chunk = ser.read(1)
+
             if chunk:
                 yield chunk[0]
             elif yield_timeouts:
-                # Heartbeat for callers that need no-data diagnostics.
                 yield None
+
     finally:
         ser.close()
 
