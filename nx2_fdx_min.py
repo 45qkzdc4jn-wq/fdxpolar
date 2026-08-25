@@ -158,13 +158,15 @@ class FdxMiniDecoder:
 
         elif header == b'\x21\x04\x25' and len(body) >= 5:
             sog_raw = u16le(body, 0)
+            cog_raw = body[3]
+
             if sog_raw >= 0xFFFE:
                 self.values.sog = None
-                self.values.cog = None
+                self.values.sog_timestamp = None
             else:
                 self.values.sog = sog_raw * 0.01
                 self.values.sog_timestamp = time.monotonic()
-                cog_raw = body[3]
+
             if cog_raw == 0xFF:
                 self.values.cog = None
             else:
