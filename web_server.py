@@ -94,6 +94,7 @@ class PolarLiveService:
 
     def __init__(
         self,
+        polar_dir: str,
         polar_path: str,
         source_mode: str,
         serial_port: str,
@@ -117,10 +118,11 @@ class PolarLiveService:
         csv_log_path: Optional[str],
         log_rate: float,
     ):
-        if polar_path.lower().endswith((".nxp", ".txt")):
-            self.polar = Nx2Polar(polar_path)
-        else:
-            self.polar = OrcPolar(polar_path)
+        self.polar_dir = Path(polar_dir).resolve()
+        self.polar_dir.mkdir(parents=True, exist_ok=True)
+        self.polar_file = ""
+        self.polar = None
+        self._set_polar_file_from_path(polar_path)
 
         self.source_mode = source_mode
         self.serial_port = serial_port
@@ -168,6 +170,7 @@ class PolarLiveService:
         self._state: Dict[str, Any] = {
             "status": "starting",
             "updated_at": datetime.now(timezone.utc).isoformat(),
+            "polar_file": self.polar_file,
             "speed_source": self.speed_source,
             "update_rate": self.update_rate,
             "damping_enabled": self.damping_enabled,
@@ -176,6 +179,48 @@ class PolarLiveService:
             "seconds_since_valid_frame": self._seconds_since_valid_frame,
             "frames_seen": {},
         }
+
+    def _list_polar_files(self) -> List[str]:
+        files: List[str] = []
+        for path in self.polar_dir.iterdir():
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in {".csv", ".nxp"}:
+                continue
+            files.append(path.name)
+        files.sort(key=lambda name: name.lower())
+        return files
+
+    def _load_polar_from_path(self, path: Path):
+        if path.suffix.lower() == ".nxp":
+            self.polar = Nx2Polar(str(path))
+        else:
+            self.polar = OrcPolar(str(path))
+
+    def _set_polar_file_from_path(self, polar_path: str):
+        candidate = Path(str(polar_path).strip())
+        file_name = candidate.name if candidate.name else ""
+        available = self._list_polar_files()
+
+        if file_name and file_name in available:
+            selected = file_name
+        elif available:
+            selected = available[0]
+        else:
+            raise ValueError(f"No .csv or .nxp polar files found in {self.polar_dir}")
+
+        path = self.polar_dir / selected
+        self._load_polar_from_path(path)
+        self.polar_file = selected
+
+    def get_polar_files(self) -> Dict[str, Any]:
+        with self._lock:
+            files = self._list_polar_files()
+            selected = self.polar_file if self.polar_file in files else (files[0] if files else "")
+            return {
+                "files": files,
+                "selected": selected,
+            }
 
     def _reset_damping_filters(self):
         self._damping_last_ts = None
@@ -211,6 +256,7 @@ class PolarLiveService:
         payload["tws_kn"] = values.tws * MS_TO_KNOTS if values.tws is not None else None
         payload["selected_speed_kn"] = values.bsp if self.speed_source == "bsp" else values.sog
         payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+        payload["polar_file"] = self.polar_file
         payload["speed_source"] = self.speed_source
         payload["update_rate"] = self.update_rate
         payload["damping_enabled"] = self.damping_enabled
@@ -485,12 +531,23 @@ class PolarLiveService:
 
     def update_runtime(
         self,
+        polar_file: Optional[str],
         speed_source: Optional[str],
         update_rate: Optional[float],
         damping_enabled: Optional[bool],
         damping_tau_s: Optional[float],
     ):
         with self._lock:
+            if polar_file is not None and str(polar_file).strip() != "":
+                selected = Path(str(polar_file).strip()).name
+                files = self._list_polar_files()
+                if selected not in files:
+                    raise ValueError(f"polar_file '{selected}' not found in {self.polar_dir}")
+                if selected != self.polar_file:
+                    self._load_polar_from_path(self.polar_dir / selected)
+                    self.polar_file = selected
+                    self._reset_damping_filters()
+
             if speed_source in {"bsp", "sog"}:
                 self.speed_source = speed_source
             if update_rate is not None:
@@ -502,6 +559,7 @@ class PolarLiveService:
                 self.damping_tau_s = max(float(damping_tau_s), 0.0)
                 self._reset_damping_filters()
 
+            self._state["polar_file"] = self.polar_file
             self._state["speed_source"] = self.speed_source
             self._state["update_rate"] = self.update_rate
             self._state["damping_enabled"] = self.damping_enabled
@@ -549,6 +607,7 @@ class ProfileStore:
         "box_height": 190,
     }
     DEFAULT_RUNTIME_CONFIG = {
+        "polar_file": "",
         "speed_source": "bsp",
         "update_rate": 1.0,
         "damping_enabled": False,
@@ -561,10 +620,12 @@ class ProfileStore:
     @staticmethod
     def _normalize_runtime_config(raw: Any) -> Dict[str, Any]:
         source = raw if isinstance(raw, dict) else {}
+        polar_file = Path(str(source.get("polar_file", "")).strip()).name
         speed_source = str(source.get("speed_source", ProfileStore.DEFAULT_RUNTIME_CONFIG["speed_source"]))
         if speed_source not in {"bsp", "sog"}:
             speed_source = ProfileStore.DEFAULT_RUNTIME_CONFIG["speed_source"]
         return {
+            "polar_file": polar_file,
             "speed_source": speed_source,
             "update_rate": max(float(source.get("update_rate", ProfileStore.DEFAULT_RUNTIME_CONFIG["update_rate"])), 0.2),
             "damping_enabled": bool(source.get("damping_enabled", ProfileStore.DEFAULT_RUNTIME_CONFIG["damping_enabled"])),
@@ -786,6 +847,7 @@ class WsHub:
 
 def create_app(args):
     service = PolarLiveService(
+        polar_dir=args.polar_dir,
         polar_path=args.polar,
         source_mode="simulate" if args.simulate_log else "serial",
         serial_port=args.port,
@@ -893,13 +955,21 @@ def create_app(args):
 
     @app.post("/api/config")
     async def config(payload: Dict[str, Any]):
-        service.update_runtime(
-            payload.get("speed_source"),
-            payload.get("update_rate"),
-            payload.get("damping_enabled"),
-            payload.get("damping_tau_s"),
-        )
+        try:
+            service.update_runtime(
+                payload.get("polar_file"),
+                payload.get("speed_source"),
+                payload.get("update_rate"),
+                payload.get("damping_enabled"),
+                payload.get("damping_tau_s"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "state": service.get_state()}
+
+    @app.get("/api/polar-files")
+    async def polar_files():
+        return service.get_polar_files()
 
     @app.get("/api/logging")
     async def logging_state():
@@ -986,6 +1056,7 @@ def create_app(args):
 def parse_args():
     ap = argparse.ArgumentParser(description="FDX Polar web dashboard server")
     ap.add_argument("--polar", default="polar/polar.csv", help="ORC polar CSV file or NXP/TXT")
+    ap.add_argument("--polar-dir", default="polar", help="Directory containing selectable .csv/.nxp polar files")
     ap.add_argument("--port", default="/dev/ttyUSB0", help="Serial port for live NX2")
     ap.add_argument("--initial-baud", type=int, default=4800)
     ap.add_argument("--fdx-baud", type=int, default=19200)

@@ -15,31 +15,6 @@
         <h1>FDX Polar Live</h1>
         <p id="connection">Connecting...</p>
       </div>
-      <div class="topbar-controls">
-        <label>
-          Speed source
-          <select id="speedSource">
-            <option value="bsp">BSP</option>
-            <option value="sog">SOG</option>
-          </select>
-        </label>
-        <label>
-          Refresh Hz
-          <input id="updateRate" type="number" min="0.2" max="10" step="0.1" value="1.0" />
-        </label>
-        <label>
-          PT2 Damping
-          <select id="dampingEnabled">
-            <option value="off">Off</option>
-            <option value="on">On</option>
-          </select>
-        </label>
-        <label>
-          PT2 Tau (s)
-          <input id="dampingTau" type="number" min="0" max="30" step="0.1" value="0.0" />
-        </label>
-        <button id="applyRuntime">Apply Runtime</button>
-      </div>
     </header>
 
     <main>
@@ -61,6 +36,40 @@
       <section class="panel config-panel">
         <h2>Connection Diagnostics</h2>
         <div id="connDiagnostics" class="diag-panel">Waiting for data...</div>
+
+        <h2>Runtime Settings</h2>
+        <p>Select active polar and runtime behavior for live calculations.</p>
+        <div class="row-selectors">
+          <label>
+            Polar file
+            <select id="polarFile"></select>
+          </label>
+          <label>
+            Speed source
+            <select id="speedSource">
+              <option value="bsp">BSP</option>
+              <option value="sog">SOG</option>
+            </select>
+          </label>
+          <label>
+            Refresh Hz
+            <input id="updateRate" type="number" min="0.2" max="10" step="0.1" value="1.0" />
+          </label>
+          <label>
+            PT2 Damping
+            <select id="dampingEnabled">
+              <option value="off">Off</option>
+              <option value="on">On</option>
+            </select>
+          </label>
+          <label>
+            PT2 Tau (s)
+            <input id="dampingTau" type="number" min="0" max="30" step="0.1" value="0.0" />
+          </label>
+        </div>
+        <div class="row">
+          <button id="applyRuntime">Apply Runtime</button>
+        </div>
 
         <h2>Widget Configuration</h2>
         <p>Toggle and reorder widgets to decide exactly what appears on screen.</p>

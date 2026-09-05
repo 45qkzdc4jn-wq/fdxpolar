@@ -36,6 +36,7 @@ const defaultDashboardLayout = {
 };
 
 const defaultRuntimeConfig = {
+  polar_file: "",
   speed_source: "bsp",
   update_rate: 1.0,
   damping_enabled: false,
@@ -61,12 +62,14 @@ let profileAutosaveInFlight = false;
 let profileAutosavePending = false;
 let profileSyncTimer = null;
 let runtimeInputsDirty = false;
+let availablePolarFiles = [];
 
 const dashboard = document.getElementById("dashboard");
 const widgetConfig = document.getElementById("widgetConfig");
 const connLabel = document.getElementById("connection");
 const profileSelect = document.getElementById("profileSelect");
 const profileName = document.getElementById("profileName");
+const polarFileInput = document.getElementById("polarFile");
 const speedSourceInput = document.getElementById("speedSource");
 const updateRateInput = document.getElementById("updateRate");
 const dampingEnabledInput = document.getElementById("dampingEnabled");
@@ -95,7 +98,8 @@ const THEME_STORAGE_KEY = "fdxpolar.theme_mode";
 
 function isEditingRuntimeInputs() {
   const active = document.activeElement;
-  return active === speedSourceInput
+  return active === polarFileInput
+    || active === speedSourceInput
     || active === updateRateInput
     || active === dampingEnabledInput
     || active === dampingTauInput;
@@ -118,7 +122,9 @@ function clampNumber(value, fallback, min, max) {
 function normalizeRuntimeConfig(raw) {
   const source = raw && typeof raw === "object" ? raw : {};
   const speed = source.speed_source === "sog" ? "sog" : "bsp";
+  const polarFile = String(source.polar_file || "").trim();
   return {
+    polar_file: polarFile,
     speed_source: speed,
     update_rate: clampNumber(source.update_rate, defaultRuntimeConfig.update_rate, 0.2, 10),
     damping_enabled: Boolean(source.damping_enabled),
@@ -200,11 +206,61 @@ function loadThemeModeFromStorage() {
 
 function collectRuntimeConfigFromInputs() {
   return normalizeRuntimeConfig({
+    polar_file: polarFileInput ? polarFileInput.value : defaultRuntimeConfig.polar_file,
     speed_source: speedSourceInput ? speedSourceInput.value : defaultRuntimeConfig.speed_source,
     update_rate: updateRateInput ? updateRateInput.value : defaultRuntimeConfig.update_rate,
     damping_enabled: dampingEnabledInput ? dampingEnabledInput.value === "on" : defaultRuntimeConfig.damping_enabled,
     damping_tau_s: dampingTauInput ? dampingTauInput.value : defaultRuntimeConfig.damping_tau_s
   });
+}
+
+function renderPolarFileOptions(files, selected) {
+  if (!polarFileInput) return;
+
+  const normalized = Array.isArray(files) ? files : [];
+  availablePolarFiles = normalized;
+  polarFileInput.innerHTML = "";
+
+  if (!normalized.length) {
+    const empty = document.createElement("option");
+    empty.value = "";
+    empty.textContent = "No polar files";
+    polarFileInput.appendChild(empty);
+    polarFileInput.value = "";
+    polarFileInput.disabled = true;
+    return;
+  }
+
+  polarFileInput.disabled = false;
+  normalized.forEach((fileName) => {
+    const option = document.createElement("option");
+    option.value = fileName;
+    option.textContent = fileName;
+    polarFileInput.appendChild(option);
+  });
+
+  const resolved = (selected && normalized.includes(selected)) ? selected : normalized[0];
+  polarFileInput.value = resolved;
+}
+
+async function loadPolarFiles(preferredFile = "") {
+  try {
+    const res = await fetch("/api/polar-files");
+    if (!res.ok) {
+      const detail = await parseErrorResponse(res);
+      showToast(`Polar files unavailable: ${detail}`, "err");
+      renderPolarFileOptions([], "");
+      return;
+    }
+
+    const data = await res.json();
+    const files = Array.isArray(data.files) ? data.files : [];
+    const selected = String(data.selected || "");
+    const desired = preferredFile && files.includes(preferredFile) ? preferredFile : selected;
+    renderPolarFileOptions(files, desired);
+  } catch {
+    renderPolarFileOptions([], "");
+  }
 }
 
 async function postRuntimeConfig(runtimeConfig) {
@@ -255,6 +311,13 @@ function syncRuntimeInputsFromState(state) {
 
   if (runtimeInputsDirty || isEditingRuntimeInputs()) {
     return;
+  }
+
+  if (polarFileInput && state.polar_file) {
+    const selected = String(state.polar_file);
+    if (availablePolarFiles.includes(selected)) {
+      polarFileInput.value = selected;
+    }
   }
 
   if (speedSourceInput && state.speed_source) {
@@ -741,6 +804,11 @@ async function loadProfiles(preferredId = "") {
 async function applyProfile(id, persistSelection = true) {
   const res = await fetch(`/api/profiles/${id}`);
   const profile = await res.json();
+
+  if (profile && profile.runtime_config && profile.runtime_config.polar_file) {
+    await loadPolarFiles(String(profile.runtime_config.polar_file));
+  }
+
   applyProfileData(profile);
   currentProfileId = id;
 
@@ -829,6 +897,7 @@ async function deleteProfile() {
 
 async function applyRuntimeConfig() {
   const runtimeConfig = collectRuntimeConfigFromInputs();
+  const polarFile = runtimeConfig.polar_file;
   const speedSource = runtimeConfig.speed_source;
   const updateRate = runtimeConfig.update_rate;
   const dampingEnabled = runtimeConfig.damping_enabled;
@@ -854,7 +923,7 @@ async function applyRuntimeConfig() {
     }
 
     showToast(
-      `Runtime updated: ${speedSource.toUpperCase()} @ ${updateRate} Hz, PT2 ${dampingEnabled ? `on (${dampingTau}s)` : "off"}`,
+      `Runtime updated: ${polarFile || "(default)"}, ${speedSource.toUpperCase()} @ ${updateRate} Hz, PT2 ${dampingEnabled ? `on (${dampingTau}s)` : "off"}`,
       "ok"
     );
   } catch {
@@ -981,7 +1050,10 @@ document.getElementById("newProfile").addEventListener("click", () => {
   widgets = structuredClone(defaultWidgets);
   phoneRows = ["tws", "twa", "tbs_kn"];
   dashboardLayout = { ...defaultDashboardLayout };
-  profileRuntimeConfig = { ...defaultRuntimeConfig };
+  profileRuntimeConfig = {
+    ...defaultRuntimeConfig,
+    polar_file: polarFileInput ? polarFileInput.value : ""
+  };
   profileAppearanceConfig = { ...defaultAppearanceConfig };
   if (themeModeInput) {
     themeModeInput.value = profileAppearanceConfig.theme_mode;
@@ -1003,7 +1075,7 @@ document.getElementById("applyRuntime").addEventListener("click", applyRuntimeCo
 if (logStartBtn) logStartBtn.addEventListener("click", startLoggingFromUi);
 if (logStopBtn) logStopBtn.addEventListener("click", stopLoggingFromUi);
 
-[speedSourceInput, updateRateInput, dampingEnabledInput, dampingTauInput].forEach((el) => {
+[polarFileInput, speedSourceInput, updateRateInput, dampingEnabledInput, dampingTauInput].forEach((el) => {
   if (!el) return;
   el.addEventListener("input", markRuntimeInputsDirty);
   el.addEventListener("change", markRuntimeInputsDirty);
@@ -1027,7 +1099,7 @@ renderPhoneRowSelectors();
 renderLayoutControls();
 renderDashboard();
 renderConnectionDiagnostics({});
-loadProfiles().catch(() => {});
+loadPolarFiles().then(() => loadProfiles()).catch(() => {});
 refreshLoggingStatus().catch(() => {});
 connectWs();
 

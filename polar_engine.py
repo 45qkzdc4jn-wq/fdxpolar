@@ -89,92 +89,49 @@ class Nx2Polar(BasePolar):
         lines=[l.strip() for l in self.path.open(encoding='utf-8',errors='ignore') if l.strip()]
         for line in lines[1:]:
             p=line.split()
+            if len(p) < 3:
+                continue
             tws=float(p[0])
             pts=[]
             vals=list(map(float,p[1:]))
-            for i in range(0,len(vals),2):
-                pts.append((vals[i+1],vals[i])) # (twa,tbs)
-            self.rows[tws]=pts
+            # NX2 rows are TBS/TWA pairs.
+            for i in range(0,len(vals)-1,2):
+                tbs=vals[i]
+                twa=vals[i+1]
+                pts.append((twa,tbs))
+            pts.sort(key=lambda point: point[0])
+            if pts:
+                self.rows[tws]=pts
 
     def speed(self, tws_kn, twa_deg):
-        tws0, tws1 = self._bounds(
-            self.tws_values,
-            tws_kn
-        )
+        if not self.rows:
+            return 0.0
 
-        def interpolate_twa(grid_tws):
-            points = []
+        tws_values=sorted(self.rows.keys())
+        tws0,tws1=self._bounds(tws_values,tws_kn)
 
-            # Lägg till optimal krysspunkt.
-            if grid_tws in self.upwind_targets:
-                points.append(
-                    self.upwind_targets[grid_tws]
-                )
+        def speed_at_twa(row_points,twa):
+            angles=[angle for angle,_ in row_points]
+            a0,a1=self._bounds(angles,twa)
+            s0=next(speed for angle,speed in row_points if angle==a0)
+            s1=next(speed for angle,speed in row_points if angle==a1)
+            return self._lerp(twa,a0,a1,s0,s1)
 
-            # Lägg till de vanliga polarvärdena.
-            for row_twa, row in self.normal_rows.items():
-                if grid_tws in row:
-                    points.append(
-                        (row_twa, row[grid_tws])
-                    )
-
-            # Lägg till optimal undanvindspunkt.
-            if grid_tws in self.downwind_targets:
-                points.append(
-                    self.downwind_targets[grid_tws]
-                )
-
-            if not points:
-                return 0.0
-
-            points.sort(key=lambda point: point[0])
-
-            angles = [
-                angle
-                for angle, speed in points
-            ]
-
-            twa0, twa1 = self._bounds(
-                angles,
-                twa_deg
-            )
-
-            speed0 = next(
-                speed
-                for angle, speed in points
-                if angle == twa0
-            )
-
-            speed1 = next(
-                speed
-                for angle, speed in points
-                if angle == twa1
-            )
-
-            return self._lerp(
-                twa_deg,
-                twa0,
-                twa1,
-                speed0,
-                speed1
-            )
-
-        speed0 = interpolate_twa(tws0)
-        speed1 = interpolate_twa(tws1)
-
-        return self._lerp(
-            tws_kn,
-            tws0,
-            tws1,
-            speed0,
-            speed1
-        )
+        s0=speed_at_twa(self.rows[tws0],twa_deg)
+        s1=speed_at_twa(self.rows[tws1],twa_deg)
+        return self._lerp(tws_kn,tws0,tws1,s0,s1)
 
     def target(self,tws_kn,downwind):
-        t0,t1=self._bounds(sorted(self.rows.keys()),tws_kn)
-        idx=8 if downwind else 0
-        twa0,s0=self.rows[t0][idx]
-        twa1,s1=self.rows[t1][idx]
+        if not self.rows:
+            return 0.0,0.0,0.0
+
+        tws_values=sorted(self.rows.keys())
+        t0,t1=self._bounds(tws_values,tws_kn)
+
+        row0=self.rows[t0]
+        row1=self.rows[t1]
+        twa0,s0=(row0[-1] if downwind else row0[0])
+        twa1,s1=(row1[-1] if downwind else row1[0])
         twa=self._lerp(tws_kn,t0,t1,twa0,twa1)
         speed=self._lerp(tws_kn,t0,t1,s0,s1)
         return twa,speed,abs(speed*math.cos(math.radians(twa)))
