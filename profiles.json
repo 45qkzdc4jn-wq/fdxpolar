@@ -219,7 +219,7 @@
         }
       ],
       "created_at": "2026-08-21T18:43:34.579623+00:00",
-      "updated_at": "2026-09-05T20:34:58.578518+00:00",
+      "updated_at": "2026-09-06T07:16:32.665520+00:00",
       "phone_rows": [
         "tbs_kn",
         "polar_percent",
@@ -236,7 +236,10 @@
         "speed_source": "sog",
         "update_rate": 2.0,
         "damping_enabled": true,
-        "damping_tau_s": 2.5
+        "damping_tau_s": 2.5,
+        "gps_time_sync_enabled": true,
+        "gps_time_sync_threshold_s": 2.0,
+        "gps_time_sync_cooldown_s": 300.0
       },
       "appearance_config": {
         "theme_mode": "day"

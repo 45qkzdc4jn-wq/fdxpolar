@@ -5,11 +5,12 @@ from concurrent.futures import thread
 import contextlib
 import csv
 import json
+import subprocess
 import threading
 import time
 import uuid
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -115,6 +116,9 @@ class PolarLiveService:
         update_rate: float,
         damping_enabled: bool,
         damping_tau_s: float,
+        gps_time_sync_enabled: bool,
+        gps_time_sync_threshold_s: float,
+        gps_time_sync_cooldown_s: float,
         csv_log_path: Optional[str],
         log_rate: float,
     ):
@@ -141,6 +145,9 @@ class PolarLiveService:
         self.update_rate = max(update_rate, 0.2)
         self.damping_enabled = bool(damping_enabled)
         self.damping_tau_s = max(float(damping_tau_s), 0.0)
+        self.gps_time_sync_enabled = bool(gps_time_sync_enabled)
+        self.gps_time_sync_threshold_s = max(float(gps_time_sync_threshold_s), 0.5)
+        self.gps_time_sync_cooldown_s = max(float(gps_time_sync_cooldown_s), 5.0)
         self.log_rate = float(log_rate)
 
         self.decoder = FdxMiniDecoder(bsp_scale=bsp_scale, bsp_offset=bsp_offset, depth_scale=depth_scale)
@@ -165,6 +172,12 @@ class PolarLiveService:
             "target_speed_kn": PT2Filter(),
             "target_vmg_kn": PT2Filter(),
         }
+        self._gps_sync_last_attempt_monotonic: Optional[float] = None
+        self._gps_sync_last_attempt_at: Optional[str] = None
+        self._gps_sync_last_success_at: Optional[str] = None
+        self._gps_sync_last_status = "disabled" if not self.gps_time_sync_enabled else "idle"
+        self._gps_sync_last_error: Optional[str] = None
+        self._gps_sync_last_offset_s: Optional[float] = None
 
         self._seq = 0
         self._state: Dict[str, Any] = {
@@ -175,10 +188,123 @@ class PolarLiveService:
             "update_rate": self.update_rate,
             "damping_enabled": self.damping_enabled,
             "damping_tau_s": self.damping_tau_s,
+            "gps_time_sync_enabled": self.gps_time_sync_enabled,
+            "gps_time_sync_threshold_s": self.gps_time_sync_threshold_s,
+            "gps_time_sync_cooldown_s": self.gps_time_sync_cooldown_s,
+            "gps_time_sync_last_attempt_at": self._gps_sync_last_attempt_at,
+            "gps_time_sync_last_success_at": self._gps_sync_last_success_at,
+            "gps_time_sync_last_status": self._gps_sync_last_status,
+            "gps_time_sync_last_error": self._gps_sync_last_error,
+            "gps_time_sync_last_offset_s": self._gps_sync_last_offset_s,
             "serial_health": self._serial_health,
             "seconds_since_valid_frame": self._seconds_since_valid_frame,
             "frames_seen": {},
         }
+
+    @staticmethod
+    def _parse_gps_time_to_utc(gps_time: str, now_utc: datetime) -> Optional[datetime]:
+        try:
+            hh, mm, ss = [int(part) for part in str(gps_time).split(":")]
+        except Exception:
+            return None
+
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+            return None
+
+        candidate = now_utc.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+        delta = (candidate - now_utc).total_seconds()
+
+        if delta > 12 * 3600:
+            candidate -= timedelta(days=1)
+        elif delta < -12 * 3600:
+            candidate += timedelta(days=1)
+
+        return candidate
+
+    def _publish_gps_sync_state(self):
+        self._state["gps_time_sync_enabled"] = self.gps_time_sync_enabled
+        self._state["gps_time_sync_threshold_s"] = self.gps_time_sync_threshold_s
+        self._state["gps_time_sync_cooldown_s"] = self.gps_time_sync_cooldown_s
+        self._state["gps_time_sync_last_attempt_at"] = self._gps_sync_last_attempt_at
+        self._state["gps_time_sync_last_success_at"] = self._gps_sync_last_success_at
+        self._state["gps_time_sync_last_status"] = self._gps_sync_last_status
+        self._state["gps_time_sync_last_error"] = self._gps_sync_last_error
+        self._state["gps_time_sync_last_offset_s"] = self._gps_sync_last_offset_s
+
+    def _maybe_sync_system_time_from_gps(self):
+        with self._lock:
+            enabled = self.gps_time_sync_enabled
+            cooldown_s = self.gps_time_sync_cooldown_s
+            threshold_s = self.gps_time_sync_threshold_s
+            gps_time = self.decoder.values.gps_time
+            gps_ts = self.decoder.values.gps_time_timestamp
+            last_attempt = self._gps_sync_last_attempt_monotonic
+
+        now_mono = time.monotonic()
+
+        if not enabled:
+            with self._lock:
+                self._gps_sync_last_status = "disabled"
+                self._publish_gps_sync_state()
+            return
+
+        if gps_time is None or gps_ts is None:
+            return
+
+        if now_mono - gps_ts > self.GPS_TIMEOUT_S:
+            return
+
+        if last_attempt is not None and (now_mono - last_attempt) < cooldown_s:
+            return
+
+        now_utc = datetime.now(timezone.utc)
+        target_utc = self._parse_gps_time_to_utc(gps_time, now_utc)
+        if target_utc is None:
+            with self._lock:
+                self._gps_sync_last_attempt_monotonic = now_mono
+                self._gps_sync_last_attempt_at = now_utc.isoformat()
+                self._gps_sync_last_status = "error"
+                self._gps_sync_last_error = "Invalid GPS time format"
+                self._gps_sync_last_offset_s = None
+                self._publish_gps_sync_state()
+            return
+
+        offset_s = (target_utc - now_utc).total_seconds()
+        if abs(offset_s) < threshold_s:
+            with self._lock:
+                self._gps_sync_last_attempt_monotonic = now_mono
+                self._gps_sync_last_attempt_at = now_utc.isoformat()
+                self._gps_sync_last_status = "skipped-within-threshold"
+                self._gps_sync_last_error = None
+                self._gps_sync_last_offset_s = round(offset_s, 3)
+                self._publish_gps_sync_state()
+            return
+
+        cmd = ["date", "-u", "-s", target_utc.strftime("%Y-%m-%d %H:%M:%S")]
+
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=8)
+            with self._lock:
+                self._gps_sync_last_attempt_monotonic = now_mono
+                self._gps_sync_last_attempt_at = now_utc.isoformat()
+                self._gps_sync_last_success_at = now_utc.isoformat()
+                self._gps_sync_last_status = "synced"
+                self._gps_sync_last_error = None
+                self._gps_sync_last_offset_s = round(offset_s, 3)
+                self._publish_gps_sync_state()
+        except Exception as exc:
+            err = str(exc)
+            if isinstance(exc, subprocess.CalledProcessError):
+                stderr = (exc.stderr or "").strip()
+                stdout = (exc.stdout or "").strip()
+                err = stderr or stdout or str(exc)
+            with self._lock:
+                self._gps_sync_last_attempt_monotonic = now_mono
+                self._gps_sync_last_attempt_at = now_utc.isoformat()
+                self._gps_sync_last_status = "error"
+                self._gps_sync_last_error = err
+                self._gps_sync_last_offset_s = round(offset_s, 3)
+                self._publish_gps_sync_state()
 
     def _list_polar_files(self) -> List[str]:
         files: List[str] = []
@@ -261,6 +387,14 @@ class PolarLiveService:
         payload["update_rate"] = self.update_rate
         payload["damping_enabled"] = self.damping_enabled
         payload["damping_tau_s"] = self.damping_tau_s
+        payload["gps_time_sync_enabled"] = self.gps_time_sync_enabled
+        payload["gps_time_sync_threshold_s"] = self.gps_time_sync_threshold_s
+        payload["gps_time_sync_cooldown_s"] = self.gps_time_sync_cooldown_s
+        payload["gps_time_sync_last_attempt_at"] = self._gps_sync_last_attempt_at
+        payload["gps_time_sync_last_success_at"] = self._gps_sync_last_success_at
+        payload["gps_time_sync_last_status"] = self._gps_sync_last_status
+        payload["gps_time_sync_last_error"] = self._gps_sync_last_error
+        payload["gps_time_sync_last_offset_s"] = self._gps_sync_last_offset_s
         payload["serial_health"] = self._serial_health
         payload["seconds_since_valid_frame"] = self._seconds_since_valid_frame
         payload["frames_seen"] = dict(self.decoder.frames_seen)
@@ -444,6 +578,7 @@ class PolarLiveService:
                     continue
 
                 self._set_serial_health(now_mono, saw_frame=True)
+                self._maybe_sync_system_time_from_gps()
 
                 result = self._calculate_polar_result()
 
@@ -536,6 +671,9 @@ class PolarLiveService:
         update_rate: Optional[float],
         damping_enabled: Optional[bool],
         damping_tau_s: Optional[float],
+        gps_time_sync_enabled: Optional[bool],
+        gps_time_sync_threshold_s: Optional[float],
+        gps_time_sync_cooldown_s: Optional[float],
     ):
         with self._lock:
             if polar_file is not None and str(polar_file).strip() != "":
@@ -559,11 +697,22 @@ class PolarLiveService:
                 self.damping_tau_s = max(float(damping_tau_s), 0.0)
                 self._reset_damping_filters()
 
+            if gps_time_sync_enabled is not None:
+                self.gps_time_sync_enabled = bool(gps_time_sync_enabled)
+                if not self.gps_time_sync_enabled:
+                    self._gps_sync_last_status = "disabled"
+                    self._gps_sync_last_error = None
+            if gps_time_sync_threshold_s is not None:
+                self.gps_time_sync_threshold_s = max(float(gps_time_sync_threshold_s), 0.5)
+            if gps_time_sync_cooldown_s is not None:
+                self.gps_time_sync_cooldown_s = max(float(gps_time_sync_cooldown_s), 5.0)
+
             self._state["polar_file"] = self.polar_file
             self._state["speed_source"] = self.speed_source
             self._state["update_rate"] = self.update_rate
             self._state["damping_enabled"] = self.damping_enabled
             self._state["damping_tau_s"] = self.damping_tau_s
+            self._publish_gps_sync_state()
 
     def get_logging_state(self) -> Dict[str, Any]:
         with self._lock:
@@ -612,6 +761,9 @@ class ProfileStore:
         "update_rate": 1.0,
         "damping_enabled": False,
         "damping_tau_s": 0.0,
+        "gps_time_sync_enabled": False,
+        "gps_time_sync_threshold_s": 2.0,
+        "gps_time_sync_cooldown_s": 300.0,
     }
     DEFAULT_APPEARANCE_CONFIG = {
         "theme_mode": "day",
@@ -630,6 +782,9 @@ class ProfileStore:
             "update_rate": max(float(source.get("update_rate", ProfileStore.DEFAULT_RUNTIME_CONFIG["update_rate"])), 0.2),
             "damping_enabled": bool(source.get("damping_enabled", ProfileStore.DEFAULT_RUNTIME_CONFIG["damping_enabled"])),
             "damping_tau_s": max(float(source.get("damping_tau_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["damping_tau_s"])), 0.0),
+            "gps_time_sync_enabled": bool(source.get("gps_time_sync_enabled", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_enabled"])),
+            "gps_time_sync_threshold_s": max(float(source.get("gps_time_sync_threshold_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_threshold_s"])), 0.5),
+            "gps_time_sync_cooldown_s": max(float(source.get("gps_time_sync_cooldown_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_cooldown_s"])), 5.0),
         }
 
     @staticmethod
@@ -868,6 +1023,9 @@ def create_app(args):
         update_rate=args.update_rate,
         damping_enabled=args.damping_enabled,
         damping_tau_s=args.damping_tau_s,
+        gps_time_sync_enabled=args.gps_time_sync_enabled,
+        gps_time_sync_threshold_s=args.gps_time_sync_threshold_s,
+        gps_time_sync_cooldown_s=args.gps_time_sync_cooldown_s,
         csv_log_path=args.csv_log,
         log_rate=args.log_rate,
     )
@@ -962,6 +1120,9 @@ def create_app(args):
                 payload.get("update_rate"),
                 payload.get("damping_enabled"),
                 payload.get("damping_tau_s"),
+                payload.get("gps_time_sync_enabled"),
+                payload.get("gps_time_sync_threshold_s"),
+                payload.get("gps_time_sync_cooldown_s"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1074,6 +1235,9 @@ def parse_args():
     ap.add_argument("--update-rate", type=float, default=1.0, help="Dashboard update rate in Hz")
     ap.add_argument("--damping-enabled", action="store_true", help="Enable PT2 damping for calculated polar values")
     ap.add_argument("--damping-tau-s", type=float, default=0.0, help="PT2 damping time constant in seconds")
+    ap.add_argument("--gps-time-sync-enabled", action="store_true", help="Enable system time sync from GPS time when available")
+    ap.add_argument("--gps-time-sync-threshold-s", type=float, default=2.0, help="Only sync clock if |GPS - system| exceeds this threshold")
+    ap.add_argument("--gps-time-sync-cooldown-s", type=float, default=300.0, help="Minimum seconds between GPS time sync attempts")
     ap.add_argument("--csv-log", help="Path to CSV log file. If set, values are recorded continuously.")
     ap.add_argument("--log-rate", type=float, default=0.0, help="CSV log rate in Hz. Use 0 for bus/frame rate.")
     ap.add_argument("--playback-speed", type=float, default=1.0, help="Playback speed for simulation")

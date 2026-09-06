@@ -66,6 +66,21 @@
             PT2 Tau (s)
             <input id="dampingTau" type="number" min="0" max="30" step="0.1" value="0.0" />
           </label>
+          <label>
+            GPS Time Sync
+            <select id="gpsTimeSyncEnabled">
+              <option value="off">Off</option>
+              <option value="on">On</option>
+            </select>
+          </label>
+          <label>
+            GPS Sync Threshold (s)
+            <input id="gpsTimeSyncThreshold" type="number" min="0.5" max="120" step="0.1" value="2.0" />
+          </label>
+          <label>
+            GPS Sync Cooldown (s)
+            <input id="gpsTimeSyncCooldown" type="number" min="5" max="86400" step="1" value="300" />
+          </label>
         </div>
         <div class="row">
           <button id="applyRuntime">Apply Runtime</button>

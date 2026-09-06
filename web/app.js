@@ -40,7 +40,10 @@ const defaultRuntimeConfig = {
   speed_source: "bsp",
   update_rate: 1.0,
   damping_enabled: false,
-  damping_tau_s: 0.0
+  damping_tau_s: 0.0,
+  gps_time_sync_enabled: false,
+  gps_time_sync_threshold_s: 2.0,
+  gps_time_sync_cooldown_s: 300.0
 };
 
 const defaultAppearanceConfig = {
@@ -74,6 +77,9 @@ const speedSourceInput = document.getElementById("speedSource");
 const updateRateInput = document.getElementById("updateRate");
 const dampingEnabledInput = document.getElementById("dampingEnabled");
 const dampingTauInput = document.getElementById("dampingTau");
+const gpsTimeSyncEnabledInput = document.getElementById("gpsTimeSyncEnabled");
+const gpsTimeSyncThresholdInput = document.getElementById("gpsTimeSyncThreshold");
+const gpsTimeSyncCooldownInput = document.getElementById("gpsTimeSyncCooldown");
 const phoneRow1 = document.getElementById("phoneRow1");
 const phoneRow2 = document.getElementById("phoneRow2");
 const phoneRow3 = document.getElementById("phoneRow3");
@@ -102,7 +108,10 @@ function isEditingRuntimeInputs() {
     || active === speedSourceInput
     || active === updateRateInput
     || active === dampingEnabledInput
-    || active === dampingTauInput;
+    || active === dampingTauInput
+    || active === gpsTimeSyncEnabledInput
+    || active === gpsTimeSyncThresholdInput
+    || active === gpsTimeSyncCooldownInput;
 }
 
 function markRuntimeInputsDirty() {
@@ -128,7 +137,10 @@ function normalizeRuntimeConfig(raw) {
     speed_source: speed,
     update_rate: clampNumber(source.update_rate, defaultRuntimeConfig.update_rate, 0.2, 10),
     damping_enabled: Boolean(source.damping_enabled),
-    damping_tau_s: clampNumber(source.damping_tau_s, defaultRuntimeConfig.damping_tau_s, 0, 30)
+    damping_tau_s: clampNumber(source.damping_tau_s, defaultRuntimeConfig.damping_tau_s, 0, 30),
+    gps_time_sync_enabled: Boolean(source.gps_time_sync_enabled),
+    gps_time_sync_threshold_s: clampNumber(source.gps_time_sync_threshold_s, defaultRuntimeConfig.gps_time_sync_threshold_s, 0.5, 120),
+    gps_time_sync_cooldown_s: clampNumber(source.gps_time_sync_cooldown_s, defaultRuntimeConfig.gps_time_sync_cooldown_s, 5, 86400)
   };
 }
 
@@ -179,6 +191,18 @@ function buildConnectionDiagnostics(state) {
     lines.push("Serial stream healthy.");
   }
 
+  const gpsSyncEnabled = Boolean(state?.gps_time_sync_enabled);
+  const gpsSyncStatus = String(state?.gps_time_sync_last_status || (gpsSyncEnabled ? "idle" : "disabled"));
+  const gpsSyncOffset = state?.gps_time_sync_last_offset_s;
+  const gpsSyncErr = String(state?.gps_time_sync_last_error || "");
+  lines.push(`GPS sync: ${gpsSyncEnabled ? "enabled" : "disabled"} (${gpsSyncStatus})`);
+  if (gpsSyncOffset !== undefined && gpsSyncOffset !== null) {
+    lines.push(`GPS sync offset: ${gpsSyncOffset}s`);
+  }
+  if (gpsSyncErr) {
+    lines.push(`GPS sync error: ${gpsSyncErr}`);
+  }
+
   return lines.join("\n");
 }
 
@@ -210,7 +234,10 @@ function collectRuntimeConfigFromInputs() {
     speed_source: speedSourceInput ? speedSourceInput.value : defaultRuntimeConfig.speed_source,
     update_rate: updateRateInput ? updateRateInput.value : defaultRuntimeConfig.update_rate,
     damping_enabled: dampingEnabledInput ? dampingEnabledInput.value === "on" : defaultRuntimeConfig.damping_enabled,
-    damping_tau_s: dampingTauInput ? dampingTauInput.value : defaultRuntimeConfig.damping_tau_s
+    damping_tau_s: dampingTauInput ? dampingTauInput.value : defaultRuntimeConfig.damping_tau_s,
+    gps_time_sync_enabled: gpsTimeSyncEnabledInput ? gpsTimeSyncEnabledInput.value === "on" : defaultRuntimeConfig.gps_time_sync_enabled,
+    gps_time_sync_threshold_s: gpsTimeSyncThresholdInput ? gpsTimeSyncThresholdInput.value : defaultRuntimeConfig.gps_time_sync_threshold_s,
+    gps_time_sync_cooldown_s: gpsTimeSyncCooldownInput ? gpsTimeSyncCooldownInput.value : defaultRuntimeConfig.gps_time_sync_cooldown_s
   });
 }
 
@@ -334,6 +361,18 @@ function syncRuntimeInputsFromState(state) {
 
   if (dampingTauInput && document.activeElement !== dampingTauInput && state.damping_tau_s !== undefined && state.damping_tau_s !== null) {
     dampingTauInput.value = String(state.damping_tau_s);
+  }
+
+  if (gpsTimeSyncEnabledInput && state.gps_time_sync_enabled !== undefined && state.gps_time_sync_enabled !== null) {
+    gpsTimeSyncEnabledInput.value = state.gps_time_sync_enabled ? "on" : "off";
+  }
+
+  if (gpsTimeSyncThresholdInput && document.activeElement !== gpsTimeSyncThresholdInput && state.gps_time_sync_threshold_s !== undefined && state.gps_time_sync_threshold_s !== null) {
+    gpsTimeSyncThresholdInput.value = String(state.gps_time_sync_threshold_s);
+  }
+
+  if (gpsTimeSyncCooldownInput && document.activeElement !== gpsTimeSyncCooldownInput && state.gps_time_sync_cooldown_s !== undefined && state.gps_time_sync_cooldown_s !== null) {
+    gpsTimeSyncCooldownInput.value = String(state.gps_time_sync_cooldown_s);
   }
 }
 
@@ -902,6 +941,9 @@ async function applyRuntimeConfig() {
   const updateRate = runtimeConfig.update_rate;
   const dampingEnabled = runtimeConfig.damping_enabled;
   const dampingTau = runtimeConfig.damping_tau_s;
+  const gpsSyncEnabled = runtimeConfig.gps_time_sync_enabled;
+  const gpsSyncThreshold = runtimeConfig.gps_time_sync_threshold_s;
+  const gpsSyncCooldown = runtimeConfig.gps_time_sync_cooldown_s;
 
   try {
     const response = await postRuntimeConfig(runtimeConfig);
@@ -923,7 +965,7 @@ async function applyRuntimeConfig() {
     }
 
     showToast(
-      `Runtime updated: ${polarFile || "(default)"}, ${speedSource.toUpperCase()} @ ${updateRate} Hz, PT2 ${dampingEnabled ? `on (${dampingTau}s)` : "off"}`,
+      `Runtime updated: ${polarFile || "(default)"}, ${speedSource.toUpperCase()} @ ${updateRate} Hz, PT2 ${dampingEnabled ? `on (${dampingTau}s)` : "off"}, GPS sync ${gpsSyncEnabled ? `on (${gpsSyncThreshold}s/${gpsSyncCooldown}s)` : "off"}`,
       "ok"
     );
   } catch {
@@ -1075,7 +1117,7 @@ document.getElementById("applyRuntime").addEventListener("click", applyRuntimeCo
 if (logStartBtn) logStartBtn.addEventListener("click", startLoggingFromUi);
 if (logStopBtn) logStopBtn.addEventListener("click", stopLoggingFromUi);
 
-[polarFileInput, speedSourceInput, updateRateInput, dampingEnabledInput, dampingTauInput].forEach((el) => {
+[polarFileInput, speedSourceInput, updateRateInput, dampingEnabledInput, dampingTauInput, gpsTimeSyncEnabledInput, gpsTimeSyncThresholdInput, gpsTimeSyncCooldownInput].forEach((el) => {
   if (!el) return;
   el.addEventListener("input", markRuntimeInputsDirty);
   el.addEventListener("change", markRuntimeInputsDirty);
