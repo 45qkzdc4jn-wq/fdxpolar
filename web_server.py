@@ -117,6 +117,8 @@ class PolarLiveService:
         damping_enabled: bool,
         damping_tau_s: float,
         gps_time_sync_enabled: bool,
+        gps_time_sync_use_sudo: bool,
+        gps_time_sync_method: str,
         gps_time_sync_threshold_s: float,
         gps_time_sync_cooldown_s: float,
         csv_log_path: Optional[str],
@@ -146,6 +148,10 @@ class PolarLiveService:
         self.damping_enabled = bool(damping_enabled)
         self.damping_tau_s = max(float(damping_tau_s), 0.0)
         self.gps_time_sync_enabled = bool(gps_time_sync_enabled)
+        self.gps_time_sync_use_sudo = bool(gps_time_sync_use_sudo)
+        self.gps_time_sync_method = str(gps_time_sync_method).strip().lower()
+        if self.gps_time_sync_method not in {"date", "timedatectl"}:
+            self.gps_time_sync_method = "date"
         self.gps_time_sync_threshold_s = max(float(gps_time_sync_threshold_s), 0.5)
         self.gps_time_sync_cooldown_s = max(float(gps_time_sync_cooldown_s), 5.0)
         self.log_rate = float(log_rate)
@@ -189,6 +195,8 @@ class PolarLiveService:
             "damping_enabled": self.damping_enabled,
             "damping_tau_s": self.damping_tau_s,
             "gps_time_sync_enabled": self.gps_time_sync_enabled,
+            "gps_time_sync_use_sudo": self.gps_time_sync_use_sudo,
+            "gps_time_sync_method": self.gps_time_sync_method,
             "gps_time_sync_threshold_s": self.gps_time_sync_threshold_s,
             "gps_time_sync_cooldown_s": self.gps_time_sync_cooldown_s,
             "gps_time_sync_last_attempt_at": self._gps_sync_last_attempt_at,
@@ -223,6 +231,8 @@ class PolarLiveService:
 
     def _publish_gps_sync_state(self):
         self._state["gps_time_sync_enabled"] = self.gps_time_sync_enabled
+        self._state["gps_time_sync_use_sudo"] = self.gps_time_sync_use_sudo
+        self._state["gps_time_sync_method"] = self.gps_time_sync_method
         self._state["gps_time_sync_threshold_s"] = self.gps_time_sync_threshold_s
         self._state["gps_time_sync_cooldown_s"] = self.gps_time_sync_cooldown_s
         self._state["gps_time_sync_last_attempt_at"] = self._gps_sync_last_attempt_at
@@ -234,6 +244,8 @@ class PolarLiveService:
     def _maybe_sync_system_time_from_gps(self):
         with self._lock:
             enabled = self.gps_time_sync_enabled
+            use_sudo = self.gps_time_sync_use_sudo
+            method = self.gps_time_sync_method
             cooldown_s = self.gps_time_sync_cooldown_s
             threshold_s = self.gps_time_sync_threshold_s
             gps_time = self.decoder.values.gps_time
@@ -280,7 +292,12 @@ class PolarLiveService:
                 self._publish_gps_sync_state()
             return
 
-        cmd = ["date", "-u", "-s", target_utc.strftime("%Y-%m-%d %H:%M:%S")]
+        if method == "timedatectl":
+            cmd = ["timedatectl", "set-time", target_utc.strftime("%Y-%m-%d %H:%M:%S UTC")]
+        else:
+            cmd = ["date", "-u", "-s", target_utc.strftime("%Y-%m-%d %H:%M:%S")]
+        if use_sudo:
+            cmd = ["sudo", "-n"] + cmd
 
         try:
             subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=8)
@@ -388,6 +405,8 @@ class PolarLiveService:
         payload["damping_enabled"] = self.damping_enabled
         payload["damping_tau_s"] = self.damping_tau_s
         payload["gps_time_sync_enabled"] = self.gps_time_sync_enabled
+        payload["gps_time_sync_use_sudo"] = self.gps_time_sync_use_sudo
+        payload["gps_time_sync_method"] = self.gps_time_sync_method
         payload["gps_time_sync_threshold_s"] = self.gps_time_sync_threshold_s
         payload["gps_time_sync_cooldown_s"] = self.gps_time_sync_cooldown_s
         payload["gps_time_sync_last_attempt_at"] = self._gps_sync_last_attempt_at
@@ -672,6 +691,8 @@ class PolarLiveService:
         damping_enabled: Optional[bool],
         damping_tau_s: Optional[float],
         gps_time_sync_enabled: Optional[bool],
+        gps_time_sync_use_sudo: Optional[bool],
+        gps_time_sync_method: Optional[str],
         gps_time_sync_threshold_s: Optional[float],
         gps_time_sync_cooldown_s: Optional[float],
     ):
@@ -702,6 +723,12 @@ class PolarLiveService:
                 if not self.gps_time_sync_enabled:
                     self._gps_sync_last_status = "disabled"
                     self._gps_sync_last_error = None
+            if gps_time_sync_use_sudo is not None:
+                self.gps_time_sync_use_sudo = bool(gps_time_sync_use_sudo)
+            if gps_time_sync_method is not None:
+                method = str(gps_time_sync_method).strip().lower()
+                if method in {"date", "timedatectl"}:
+                    self.gps_time_sync_method = method
             if gps_time_sync_threshold_s is not None:
                 self.gps_time_sync_threshold_s = max(float(gps_time_sync_threshold_s), 0.5)
             if gps_time_sync_cooldown_s is not None:
@@ -762,6 +789,8 @@ class ProfileStore:
         "damping_enabled": False,
         "damping_tau_s": 0.0,
         "gps_time_sync_enabled": False,
+        "gps_time_sync_use_sudo": False,
+        "gps_time_sync_method": "date",
         "gps_time_sync_threshold_s": 2.0,
         "gps_time_sync_cooldown_s": 300.0,
     }
@@ -776,6 +805,10 @@ class ProfileStore:
         speed_source = str(source.get("speed_source", ProfileStore.DEFAULT_RUNTIME_CONFIG["speed_source"]))
         if speed_source not in {"bsp", "sog"}:
             speed_source = ProfileStore.DEFAULT_RUNTIME_CONFIG["speed_source"]
+        gps_time_sync_method = str(source.get("gps_time_sync_method", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_method"]))
+        gps_time_sync_method = gps_time_sync_method.strip().lower()
+        if gps_time_sync_method not in {"date", "timedatectl"}:
+            gps_time_sync_method = ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_method"]
         return {
             "polar_file": polar_file,
             "speed_source": speed_source,
@@ -783,6 +816,8 @@ class ProfileStore:
             "damping_enabled": bool(source.get("damping_enabled", ProfileStore.DEFAULT_RUNTIME_CONFIG["damping_enabled"])),
             "damping_tau_s": max(float(source.get("damping_tau_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["damping_tau_s"])), 0.0),
             "gps_time_sync_enabled": bool(source.get("gps_time_sync_enabled", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_enabled"])),
+            "gps_time_sync_use_sudo": bool(source.get("gps_time_sync_use_sudo", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_use_sudo"])),
+            "gps_time_sync_method": gps_time_sync_method,
             "gps_time_sync_threshold_s": max(float(source.get("gps_time_sync_threshold_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_threshold_s"])), 0.5),
             "gps_time_sync_cooldown_s": max(float(source.get("gps_time_sync_cooldown_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_cooldown_s"])), 5.0),
         }
@@ -1024,6 +1059,8 @@ def create_app(args):
         damping_enabled=args.damping_enabled,
         damping_tau_s=args.damping_tau_s,
         gps_time_sync_enabled=args.gps_time_sync_enabled,
+        gps_time_sync_use_sudo=args.gps_time_sync_use_sudo,
+        gps_time_sync_method=args.gps_time_sync_method,
         gps_time_sync_threshold_s=args.gps_time_sync_threshold_s,
         gps_time_sync_cooldown_s=args.gps_time_sync_cooldown_s,
         csv_log_path=args.csv_log,
@@ -1121,6 +1158,8 @@ def create_app(args):
                 payload.get("damping_enabled"),
                 payload.get("damping_tau_s"),
                 payload.get("gps_time_sync_enabled"),
+                payload.get("gps_time_sync_use_sudo"),
+                payload.get("gps_time_sync_method"),
                 payload.get("gps_time_sync_threshold_s"),
                 payload.get("gps_time_sync_cooldown_s"),
             )
@@ -1236,6 +1275,8 @@ def parse_args():
     ap.add_argument("--damping-enabled", action="store_true", help="Enable PT2 damping for calculated polar values")
     ap.add_argument("--damping-tau-s", type=float, default=0.0, help="PT2 damping time constant in seconds")
     ap.add_argument("--gps-time-sync-enabled", action="store_true", help="Enable system time sync from GPS time when available")
+    ap.add_argument("--gps-time-sync-use-sudo", action="store_true", help="Use non-interactive sudo for time sync command (requires sudoers NOPASSWD)")
+    ap.add_argument("--gps-time-sync-method", choices=["date", "timedatectl"], default="date", help="System clock sync command")
     ap.add_argument("--gps-time-sync-threshold-s", type=float, default=2.0, help="Only sync clock if |GPS - system| exceeds this threshold")
     ap.add_argument("--gps-time-sync-cooldown-s", type=float, default=300.0, help="Minimum seconds between GPS time sync attempts")
     ap.add_argument("--csv-log", help="Path to CSV log file. If set, values are recorded continuously.")

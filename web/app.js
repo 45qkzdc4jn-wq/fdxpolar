@@ -42,6 +42,8 @@ const defaultRuntimeConfig = {
   damping_enabled: false,
   damping_tau_s: 0.0,
   gps_time_sync_enabled: false,
+  gps_time_sync_use_sudo: false,
+  gps_time_sync_method: "date",
   gps_time_sync_threshold_s: 2.0,
   gps_time_sync_cooldown_s: 300.0
 };
@@ -78,6 +80,8 @@ const updateRateInput = document.getElementById("updateRate");
 const dampingEnabledInput = document.getElementById("dampingEnabled");
 const dampingTauInput = document.getElementById("dampingTau");
 const gpsTimeSyncEnabledInput = document.getElementById("gpsTimeSyncEnabled");
+const gpsTimeSyncUseSudoInput = document.getElementById("gpsTimeSyncUseSudo");
+const gpsTimeSyncMethodInput = document.getElementById("gpsTimeSyncMethod");
 const gpsTimeSyncThresholdInput = document.getElementById("gpsTimeSyncThreshold");
 const gpsTimeSyncCooldownInput = document.getElementById("gpsTimeSyncCooldown");
 const phoneRow1 = document.getElementById("phoneRow1");
@@ -110,6 +114,8 @@ function isEditingRuntimeInputs() {
     || active === dampingEnabledInput
     || active === dampingTauInput
     || active === gpsTimeSyncEnabledInput
+    || active === gpsTimeSyncUseSudoInput
+    || active === gpsTimeSyncMethodInput
     || active === gpsTimeSyncThresholdInput
     || active === gpsTimeSyncCooldownInput;
 }
@@ -132,6 +138,7 @@ function normalizeRuntimeConfig(raw) {
   const source = raw && typeof raw === "object" ? raw : {};
   const speed = source.speed_source === "sog" ? "sog" : "bsp";
   const polarFile = String(source.polar_file || "").trim();
+  const gpsSyncMethod = source.gps_time_sync_method === "timedatectl" ? "timedatectl" : "date";
   return {
     polar_file: polarFile,
     speed_source: speed,
@@ -139,6 +146,8 @@ function normalizeRuntimeConfig(raw) {
     damping_enabled: Boolean(source.damping_enabled),
     damping_tau_s: clampNumber(source.damping_tau_s, defaultRuntimeConfig.damping_tau_s, 0, 30),
     gps_time_sync_enabled: Boolean(source.gps_time_sync_enabled),
+    gps_time_sync_use_sudo: Boolean(source.gps_time_sync_use_sudo),
+    gps_time_sync_method: gpsSyncMethod,
     gps_time_sync_threshold_s: clampNumber(source.gps_time_sync_threshold_s, defaultRuntimeConfig.gps_time_sync_threshold_s, 0.5, 120),
     gps_time_sync_cooldown_s: clampNumber(source.gps_time_sync_cooldown_s, defaultRuntimeConfig.gps_time_sync_cooldown_s, 5, 86400)
   };
@@ -192,15 +201,21 @@ function buildConnectionDiagnostics(state) {
   }
 
   const gpsSyncEnabled = Boolean(state?.gps_time_sync_enabled);
+  const gpsSyncUseSudo = Boolean(state?.gps_time_sync_use_sudo);
+  const gpsSyncMethod = String(state?.gps_time_sync_method || "date");
   const gpsSyncStatus = String(state?.gps_time_sync_last_status || (gpsSyncEnabled ? "idle" : "disabled"));
   const gpsSyncOffset = state?.gps_time_sync_last_offset_s;
   const gpsSyncErr = String(state?.gps_time_sync_last_error || "");
-  lines.push(`GPS sync: ${gpsSyncEnabled ? "enabled" : "disabled"} (${gpsSyncStatus})`);
+  lines.push(`GPS sync: ${gpsSyncEnabled ? "enabled" : "disabled"} (${gpsSyncStatus}, method=${gpsSyncMethod}, sudo=${gpsSyncUseSudo ? "on" : "off"})`);
   if (gpsSyncOffset !== undefined && gpsSyncOffset !== null) {
     lines.push(`GPS sync offset: ${gpsSyncOffset}s`);
   }
   if (gpsSyncErr) {
     lines.push(`GPS sync error: ${gpsSyncErr}`);
+    const errLow = gpsSyncErr.toLowerCase();
+    if (errLow.includes("permission denied") || errLow.includes("operation not permitted") || errLow.includes("a password is required")) {
+      lines.push("Hint: Enable 'GPS Sync via sudo' and allow NOPASSWD for 'date -u -s ...' in sudoers.");
+    }
   }
 
   return lines.join("\n");
@@ -236,6 +251,8 @@ function collectRuntimeConfigFromInputs() {
     damping_enabled: dampingEnabledInput ? dampingEnabledInput.value === "on" : defaultRuntimeConfig.damping_enabled,
     damping_tau_s: dampingTauInput ? dampingTauInput.value : defaultRuntimeConfig.damping_tau_s,
     gps_time_sync_enabled: gpsTimeSyncEnabledInput ? gpsTimeSyncEnabledInput.value === "on" : defaultRuntimeConfig.gps_time_sync_enabled,
+    gps_time_sync_use_sudo: gpsTimeSyncUseSudoInput ? gpsTimeSyncUseSudoInput.value === "on" : defaultRuntimeConfig.gps_time_sync_use_sudo,
+    gps_time_sync_method: gpsTimeSyncMethodInput ? gpsTimeSyncMethodInput.value : defaultRuntimeConfig.gps_time_sync_method,
     gps_time_sync_threshold_s: gpsTimeSyncThresholdInput ? gpsTimeSyncThresholdInput.value : defaultRuntimeConfig.gps_time_sync_threshold_s,
     gps_time_sync_cooldown_s: gpsTimeSyncCooldownInput ? gpsTimeSyncCooldownInput.value : defaultRuntimeConfig.gps_time_sync_cooldown_s
   });
@@ -365,6 +382,14 @@ function syncRuntimeInputsFromState(state) {
 
   if (gpsTimeSyncEnabledInput && state.gps_time_sync_enabled !== undefined && state.gps_time_sync_enabled !== null) {
     gpsTimeSyncEnabledInput.value = state.gps_time_sync_enabled ? "on" : "off";
+  }
+
+  if (gpsTimeSyncUseSudoInput && state.gps_time_sync_use_sudo !== undefined && state.gps_time_sync_use_sudo !== null) {
+    gpsTimeSyncUseSudoInput.value = state.gps_time_sync_use_sudo ? "on" : "off";
+  }
+
+  if (gpsTimeSyncMethodInput && state.gps_time_sync_method) {
+    gpsTimeSyncMethodInput.value = state.gps_time_sync_method === "timedatectl" ? "timedatectl" : "date";
   }
 
   if (gpsTimeSyncThresholdInput && document.activeElement !== gpsTimeSyncThresholdInput && state.gps_time_sync_threshold_s !== undefined && state.gps_time_sync_threshold_s !== null) {
@@ -942,6 +967,8 @@ async function applyRuntimeConfig() {
   const dampingEnabled = runtimeConfig.damping_enabled;
   const dampingTau = runtimeConfig.damping_tau_s;
   const gpsSyncEnabled = runtimeConfig.gps_time_sync_enabled;
+  const gpsSyncUseSudo = runtimeConfig.gps_time_sync_use_sudo;
+  const gpsSyncMethod = runtimeConfig.gps_time_sync_method;
   const gpsSyncThreshold = runtimeConfig.gps_time_sync_threshold_s;
   const gpsSyncCooldown = runtimeConfig.gps_time_sync_cooldown_s;
 
@@ -965,7 +992,7 @@ async function applyRuntimeConfig() {
     }
 
     showToast(
-      `Runtime updated: ${polarFile || "(default)"}, ${speedSource.toUpperCase()} @ ${updateRate} Hz, PT2 ${dampingEnabled ? `on (${dampingTau}s)` : "off"}, GPS sync ${gpsSyncEnabled ? `on (${gpsSyncThreshold}s/${gpsSyncCooldown}s)` : "off"}`,
+      `Runtime updated: ${polarFile || "(default)"}, ${speedSource.toUpperCase()} @ ${updateRate} Hz, PT2 ${dampingEnabled ? `on (${dampingTau}s)` : "off"}, GPS sync ${gpsSyncEnabled ? `on (${gpsSyncMethod}, sudo ${gpsSyncUseSudo ? "on" : "off"}, ${gpsSyncThreshold}s/${gpsSyncCooldown}s)` : "off"}`,
       "ok"
     );
   } catch {
@@ -1117,7 +1144,7 @@ document.getElementById("applyRuntime").addEventListener("click", applyRuntimeCo
 if (logStartBtn) logStartBtn.addEventListener("click", startLoggingFromUi);
 if (logStopBtn) logStopBtn.addEventListener("click", stopLoggingFromUi);
 
-[polarFileInput, speedSourceInput, updateRateInput, dampingEnabledInput, dampingTauInput, gpsTimeSyncEnabledInput, gpsTimeSyncThresholdInput, gpsTimeSyncCooldownInput].forEach((el) => {
+[polarFileInput, speedSourceInput, updateRateInput, dampingEnabledInput, dampingTauInput, gpsTimeSyncEnabledInput, gpsTimeSyncUseSudoInput, gpsTimeSyncMethodInput, gpsTimeSyncThresholdInput, gpsTimeSyncCooldownInput].forEach((el) => {
   if (!el) return;
   el.addEventListener("input", markRuntimeInputsDirty);
   el.addEventListener("change", markRuntimeInputsDirty);
