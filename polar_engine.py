@@ -47,12 +47,92 @@ class OrcPolar(BasePolar):
         v=(v or '').strip().replace(',','.')
         return float(v) if v else 0.0
 
-    def load(self):
-        rows=list(csv.reader(self.path.open(encoding='utf-8-sig'),delimiter=self.delimiter))
+    @staticmethod
+    def _pick_delimiter(text:str, default:str=';') -> str:
+        first_line = text.splitlines()[0] if text else ''
+        if first_line.count(',') > first_line.count(';'):
+            return ','
+        return default
+
+    @staticmethod
+    def _label(value:str) -> str:
+        return str(value or '').strip().lower()
+
+    def _load_tabular_orc(self, rows):
+        if not rows:
+            return
+
+        self.tws_values=[self._num(x) for x in rows[0][1:] if str(x).strip()]
+
+        beat_angles=None
+        beat_vmg=None
+        run_vmg=None
+        gybe_angles=None
+
+        for row in rows[1:]:
+            if not row:
+                continue
+            key = self._label(row[0])
+            vals = [self._num(x) for x in row[1:len(self.tws_values)+1]]
+
+            if key.startswith('beat angles'):
+                beat_angles = vals
+                continue
+            if key.startswith('beat vmg'):
+                beat_vmg = vals
+                continue
+            if key.startswith('run vmg'):
+                run_vmg = vals
+                continue
+            if key.startswith('gybe angles'):
+                gybe_angles = vals
+                continue
+
+            try:
+                twa = self._num(row[0])
+            except Exception:
+                continue
+
+            row_map = {}
+            for i, tws in enumerate(self.tws_values):
+                speed = vals[i] if i < len(vals) else 0.0
+                if speed > 0:
+                    row_map[tws] = speed
+            if row_map:
+                self.normal_rows[twa] = row_map
+
+        if beat_angles and beat_vmg:
+            for i, tws in enumerate(self.tws_values):
+                if i >= len(beat_angles) or i >= len(beat_vmg):
+                    continue
+                twa = beat_angles[i]
+                vmg = beat_vmg[i]
+                c = math.cos(math.radians(twa))
+                if abs(c) < 1e-9:
+                    continue
+                speed = vmg / abs(c)
+                if speed > 0:
+                    self.upwind_targets[tws] = (twa, speed)
+
+        if gybe_angles and run_vmg:
+            for i, tws in enumerate(self.tws_values):
+                if i >= len(gybe_angles) or i >= len(run_vmg):
+                    continue
+                twa = gybe_angles[i]
+                vmg = run_vmg[i]
+                c = math.cos(math.radians(twa))
+                if abs(c) < 1e-9:
+                    continue
+                speed = vmg / abs(c)
+                if speed > 0:
+                    self.downwind_targets[tws] = (twa, speed)
+
+    def _load_legacy_sparse_orc(self, rows):
         self.tws_values=[self._num(x) for x in rows[0][1:]]
         sparse=[]
         for row in rows[1:]:
-            if not row or not row[0].strip(): continue
+            if not row or not row[0].strip():
+                continue
             twa=self._num(row[0]); speeds=[self._num(x) for x in row[1:]]
             speeds += [0.0]*max(0,len(self.tws_values)-len(speeds))
             nz=[(self.tws_values[i],speeds[i]) for i in range(len(self.tws_values)) if speeds[i]>0]
@@ -62,6 +142,19 @@ class OrcPolar(BasePolar):
                 sparse.append((twa,nz[0][0],nz[0][1]))
         for twa,tws,speed in sparse:
             (self.upwind_targets if twa<90 else self.downwind_targets)[tws]=(twa,speed)
+
+    def load(self):
+        text = self.path.read_text(encoding='utf-8-sig')
+        delim = self._pick_delimiter(text, self.delimiter)
+        rows = list(csv.reader(text.splitlines(), delimiter=delim))
+        if not rows:
+            return
+
+        first_label = self._label(rows[0][0]) if rows[0] else ''
+        if first_label.startswith('wind velocity'):
+            self._load_tabular_orc(rows)
+        else:
+            self._load_legacy_sparse_orc(rows)
 
     def speed(self,tws_kn,twa_deg):
         twa0,twa1=self._bounds(sorted(self.normal_rows.keys()),twa_deg)

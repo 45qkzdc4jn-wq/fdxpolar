@@ -5,6 +5,7 @@ from concurrent.futures import thread
 import contextlib
 import csv
 import json
+import shutil
 import subprocess
 import threading
 import time
@@ -15,8 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 import uvicorn
 
@@ -93,6 +94,27 @@ class PolarLiveService:
         b"\x24\x07\x23",  # GPS time
     }
 
+    DEFAULT_DAMPING_FACTORS = {
+        "tbs_kn": 1.0,
+        "polar_percent": 1.0,
+        "actual_vmg_kn": 1.0,
+        "target_twa_deg": 0.0,
+        "target_speed_kn": 0.0,
+        "target_vmg_kn": 0.0,
+    }
+
+    @classmethod
+    def normalize_damping_factors(cls, raw: Any) -> Dict[str, float]:
+        source = raw if isinstance(raw, dict) else {}
+        out: Dict[str, float] = {}
+        for key, default in cls.DEFAULT_DAMPING_FACTORS.items():
+            try:
+                value = float(source.get(key, default))
+            except (TypeError, ValueError):
+                value = float(default)
+            out[key] = max(0.0, min(8.0, value))
+        return out
+
     def __init__(
         self,
         polar_dir: str,
@@ -114,6 +136,7 @@ class PolarLiveService:
         bsp_offset: float,
         depth_scale: float,
         update_rate: float,
+        orc_tn_factor: float,
         damping_enabled: bool,
         damping_tau_s: float,
         gps_time_sync_enabled: bool,
@@ -145,8 +168,10 @@ class PolarLiveService:
 
         self.speed_source = speed_source
         self.update_rate = max(update_rate, 0.2)
+        self.orc_tn_factor = max(0.5, min(1.5, float(orc_tn_factor)))
         self.damping_enabled = bool(damping_enabled)
         self.damping_tau_s = max(float(damping_tau_s), 0.0)
+        self.damping_factors = self.normalize_damping_factors(None)
         self.gps_time_sync_enabled = bool(gps_time_sync_enabled)
         self.gps_time_sync_use_sudo = bool(gps_time_sync_use_sudo)
         self.gps_time_sync_method = str(gps_time_sync_method).strip().lower()
@@ -192,8 +217,10 @@ class PolarLiveService:
             "polar_file": self.polar_file,
             "speed_source": self.speed_source,
             "update_rate": self.update_rate,
+            "orc_tn_factor": self.orc_tn_factor,
             "damping_enabled": self.damping_enabled,
             "damping_tau_s": self.damping_tau_s,
+            "damping_factors": dict(self.damping_factors),
             "gps_time_sync_enabled": self.gps_time_sync_enabled,
             "gps_time_sync_use_sudo": self.gps_time_sync_use_sudo,
             "gps_time_sync_method": self.gps_time_sync_method,
@@ -292,15 +319,46 @@ class PolarLiveService:
                 self._publish_gps_sync_state()
             return
 
+        date_bin = shutil.which("date") or "/usr/bin/date"
+        timedatectl_bin = shutil.which("timedatectl") or "/usr/bin/timedatectl"
+        sudo_bin = shutil.which("sudo") or "/usr/bin/sudo"
+
         if method == "timedatectl":
-            cmd = ["timedatectl", "set-time", target_utc.strftime("%Y-%m-%d %H:%M:%S UTC")]
+            base_cmd = [timedatectl_bin, "set-time", target_utc.strftime("%Y-%m-%d %H:%M:%S UTC")]
         else:
-            cmd = ["date", "-u", "-s", target_utc.strftime("%Y-%m-%d %H:%M:%S")]
+            base_cmd = [date_bin, "-u", "-s", target_utc.strftime("%Y-%m-%d %H:%M:%S")]
+
+        attempted_cmds: List[List[str]] = []
+        cmds_to_try: List[List[str]] = []
         if use_sudo:
-            cmd = ["sudo", "-n"] + cmd
+            cmds_to_try.append([sudo_bin, "-n"] + base_cmd)
+        else:
+            cmds_to_try.append(base_cmd)
+            # Auto-fallback for common setup mistakes: if direct set fails due permissions,
+            # try non-interactive sudo once even when the toggle is currently off.
+            cmds_to_try.append([sudo_bin, "-n"] + base_cmd)
+
+        last_exc: Optional[Exception] = None
+        synced = False
+        for cmd in cmds_to_try:
+            attempted_cmds.append(cmd)
+            try:
+                subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=8)
+                synced = True
+                break
+            except Exception as exc:
+                last_exc = exc
+                if isinstance(exc, subprocess.CalledProcessError):
+                    stderr = (exc.stderr or "").lower()
+                    stdout = (exc.stdout or "").lower()
+                    combined = f"{stderr} {stdout}"
+                    # Retry only when failure looks permission-related.
+                    if "permission denied" not in combined and "operation not permitted" not in combined and "not allowed" not in combined and "password is required" not in combined:
+                        break
 
         try:
-            subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=8)
+            if not synced:
+                raise last_exc or RuntimeError("time sync command failed")
             with self._lock:
                 self._gps_sync_last_attempt_monotonic = now_mono
                 self._gps_sync_last_attempt_at = now_utc.isoformat()
@@ -315,6 +373,9 @@ class PolarLiveService:
                 stderr = (exc.stderr or "").strip()
                 stdout = (exc.stdout or "").strip()
                 err = stderr or stdout or str(exc)
+            attempted = " | ".join(" ".join(c) for c in attempted_cmds) if attempted_cmds else ""
+            if attempted:
+                err = f"{err} (attempted: {attempted})"
             with self._lock:
                 self._gps_sync_last_attempt_monotonic = now_mono
                 self._gps_sync_last_attempt_at = now_utc.isoformat()
@@ -328,7 +389,7 @@ class PolarLiveService:
         for path in self.polar_dir.iterdir():
             if not path.is_file():
                 continue
-            if path.suffix.lower() not in {".csv", ".nxp"}:
+            if path.suffix.lower() not in {".csv", ".nxp", ".orc"}:
                 continue
             files.append(path.name)
         files.sort(key=lambda name: name.lower())
@@ -350,7 +411,7 @@ class PolarLiveService:
         elif available:
             selected = available[0]
         else:
-            raise ValueError(f"No .csv or .nxp polar files found in {self.polar_dir}")
+            raise ValueError(f"No .csv, .orc, or .nxp polar files found in {self.polar_dir}")
 
         path = self.polar_dir / selected
         self._load_polar_from_path(path)
@@ -402,8 +463,10 @@ class PolarLiveService:
         payload["polar_file"] = self.polar_file
         payload["speed_source"] = self.speed_source
         payload["update_rate"] = self.update_rate
+        payload["orc_tn_factor"] = self.orc_tn_factor
         payload["damping_enabled"] = self.damping_enabled
         payload["damping_tau_s"] = self.damping_tau_s
+        payload["damping_factors"] = dict(self.damping_factors)
         payload["gps_time_sync_enabled"] = self.gps_time_sync_enabled
         payload["gps_time_sync_use_sudo"] = self.gps_time_sync_use_sudo
         payload["gps_time_sync_method"] = self.gps_time_sync_method
@@ -479,6 +542,22 @@ class PolarLiveService:
         tws_kn = values.tws * MS_TO_KNOTS
         try:
             result = self.polar.calculate(tws_kn, values.twa, speed)
+            if isinstance(self.polar, OrcPolar):
+                factor = self.orc_tn_factor
+                if factor != 1.0:
+                    scaled_tbs = result.tbs_kn * factor
+                    scaled_target_speed = result.target_speed_kn * factor
+                    scaled_target_vmg = result.target_vmg_kn * factor
+                    scaled_polar_percent = None
+                    if result.polar_percent is not None:
+                        scaled_polar_percent = result.polar_percent / factor if factor != 0 else result.polar_percent
+                    result = replace(
+                        result,
+                        tbs_kn=scaled_tbs,
+                        target_speed_kn=scaled_target_speed,
+                        target_vmg_kn=scaled_target_vmg,
+                        polar_percent=scaled_polar_percent,
+                    )
             return self._apply_damping(result)
         except Exception as exc:  # defensive runtime guard
             with self._lock:
@@ -495,14 +574,21 @@ class PolarLiveService:
             dt_s = 0.0 if self._damping_last_ts is None else max(0.0, now - self._damping_last_ts)
             self._damping_last_ts = now
 
+            def damp_value(filter_key: str, value: float) -> float:
+                factor = self.damping_factors.get(filter_key, 1.0)
+                effective_tau = tau_s * max(0.0, factor)
+                if effective_tau <= 0.0:
+                    return value
+                return self._pt2_filters[filter_key].apply(value, dt_s, effective_tau)
+
             return replace(
                 result,
-                tbs_kn=self._pt2_filters["tbs_kn"].apply(result.tbs_kn, dt_s, tau_s),
-                polar_percent=None if result.polar_percent is None else self._pt2_filters["polar_percent"].apply(result.polar_percent, dt_s, tau_s),
-                actual_vmg_kn=self._pt2_filters["actual_vmg_kn"].apply(result.actual_vmg_kn, dt_s, tau_s),
-                target_twa_deg=self._pt2_filters["target_twa_deg"].apply(result.target_twa_deg, dt_s, tau_s),
-                target_speed_kn=self._pt2_filters["target_speed_kn"].apply(result.target_speed_kn, dt_s, tau_s),
-                target_vmg_kn=self._pt2_filters["target_vmg_kn"].apply(result.target_vmg_kn, dt_s, tau_s),
+                tbs_kn=damp_value("tbs_kn", result.tbs_kn),
+                polar_percent=None if result.polar_percent is None else damp_value("polar_percent", result.polar_percent),
+                actual_vmg_kn=damp_value("actual_vmg_kn", result.actual_vmg_kn),
+                target_twa_deg=damp_value("target_twa_deg", result.target_twa_deg),
+                target_speed_kn=damp_value("target_speed_kn", result.target_speed_kn),
+                target_vmg_kn=damp_value("target_vmg_kn", result.target_vmg_kn),
             )
 
     def _set_serial_health(self, now_mono: float, saw_frame: bool) -> bool:
@@ -688,8 +774,10 @@ class PolarLiveService:
         polar_file: Optional[str],
         speed_source: Optional[str],
         update_rate: Optional[float],
+        orc_tn_factor: Optional[float],
         damping_enabled: Optional[bool],
         damping_tau_s: Optional[float],
+        damping_factors: Optional[Dict[str, Any]],
         gps_time_sync_enabled: Optional[bool],
         gps_time_sync_use_sudo: Optional[bool],
         gps_time_sync_method: Optional[str],
@@ -711,11 +799,16 @@ class PolarLiveService:
                 self.speed_source = speed_source
             if update_rate is not None:
                 self.update_rate = max(float(update_rate), 0.2)
+            if orc_tn_factor is not None:
+                self.orc_tn_factor = max(0.5, min(1.5, float(orc_tn_factor)))
             if damping_enabled is not None:
                 self.damping_enabled = bool(damping_enabled)
                 self._reset_damping_filters()
             if damping_tau_s is not None:
                 self.damping_tau_s = max(float(damping_tau_s), 0.0)
+                self._reset_damping_filters()
+            if damping_factors is not None:
+                self.damping_factors = self.normalize_damping_factors(damping_factors)
                 self._reset_damping_filters()
 
             if gps_time_sync_enabled is not None:
@@ -737,8 +830,10 @@ class PolarLiveService:
             self._state["polar_file"] = self.polar_file
             self._state["speed_source"] = self.speed_source
             self._state["update_rate"] = self.update_rate
+            self._state["orc_tn_factor"] = self.orc_tn_factor
             self._state["damping_enabled"] = self.damping_enabled
             self._state["damping_tau_s"] = self.damping_tau_s
+            self._state["damping_factors"] = dict(self.damping_factors)
             self._publish_gps_sync_state()
 
     def get_logging_state(self) -> Dict[str, Any]:
@@ -786,8 +881,10 @@ class ProfileStore:
         "polar_file": "",
         "speed_source": "bsp",
         "update_rate": 1.0,
+        "orc_tn_factor": 1.0,
         "damping_enabled": False,
         "damping_tau_s": 0.0,
+        "damping_factors": dict(PolarLiveService.DEFAULT_DAMPING_FACTORS),
         "gps_time_sync_enabled": False,
         "gps_time_sync_use_sudo": False,
         "gps_time_sync_method": "date",
@@ -813,8 +910,10 @@ class ProfileStore:
             "polar_file": polar_file,
             "speed_source": speed_source,
             "update_rate": max(float(source.get("update_rate", ProfileStore.DEFAULT_RUNTIME_CONFIG["update_rate"])), 0.2),
+            "orc_tn_factor": max(0.5, min(1.5, float(source.get("orc_tn_factor", ProfileStore.DEFAULT_RUNTIME_CONFIG["orc_tn_factor"])))),
             "damping_enabled": bool(source.get("damping_enabled", ProfileStore.DEFAULT_RUNTIME_CONFIG["damping_enabled"])),
             "damping_tau_s": max(float(source.get("damping_tau_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["damping_tau_s"])), 0.0),
+            "damping_factors": PolarLiveService.normalize_damping_factors(source.get("damping_factors", ProfileStore.DEFAULT_RUNTIME_CONFIG["damping_factors"])),
             "gps_time_sync_enabled": bool(source.get("gps_time_sync_enabled", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_enabled"])),
             "gps_time_sync_use_sudo": bool(source.get("gps_time_sync_use_sudo", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_use_sudo"])),
             "gps_time_sync_method": gps_time_sync_method,
@@ -1056,6 +1155,7 @@ def create_app(args):
         bsp_offset=args.bsp_offset,
         depth_scale=args.depth_scale,
         update_rate=args.update_rate,
+        orc_tn_factor=args.orc_tn_factor,
         damping_enabled=args.damping_enabled,
         damping_tau_s=args.damping_tau_s,
         gps_time_sync_enabled=args.gps_time_sync_enabled,
@@ -1070,12 +1170,61 @@ def create_app(args):
     web_dir = Path(args.web_dir).resolve()
     profile_store = ProfileStore(Path(args.profile_store).resolve())
     ws_hub = WsHub()
+
+    def apply_active_profile_runtime() -> None:
+        active_profile_id = profile_store.get_active_profile_id()
+        if not active_profile_id:
+            profiles = profile_store.list()
+            if profiles:
+                active_profile_id = profiles[0].get("id")
+                if active_profile_id:
+                    profile_store.set_active_profile_id(active_profile_id)
+
+        if not active_profile_id:
+            return
+
+        profile = profile_store.get(active_profile_id)
+        if not profile:
+            return
+
+        runtime = ProfileStore._normalize_runtime_config(
+            profile.get("runtime_config", ProfileStore.DEFAULT_RUNTIME_CONFIG)
+        )
+
+        try:
+            service.update_runtime(
+                runtime.get("polar_file"),
+                runtime.get("speed_source"),
+                runtime.get("update_rate"),
+                runtime.get("orc_tn_factor"),
+                runtime.get("damping_enabled"),
+                runtime.get("damping_tau_s"),
+                runtime.get("damping_factors"),
+                runtime.get("gps_time_sync_enabled"),
+                runtime.get("gps_time_sync_use_sudo"),
+                runtime.get("gps_time_sync_method"),
+                runtime.get("gps_time_sync_threshold_s"),
+                runtime.get("gps_time_sync_cooldown_s"),
+            )
+        except ValueError:
+            # Fall back to the CLI-selected polar while still applying non-polar runtime values.
+            service.update_runtime(
+                None,
+                runtime.get("speed_source"),
+                runtime.get("update_rate"),
+                runtime.get("orc_tn_factor"),
+                runtime.get("damping_enabled"),
+                runtime.get("damping_tau_s"),
+                runtime.get("damping_factors"),
+                runtime.get("gps_time_sync_enabled"),
+                runtime.get("gps_time_sync_use_sudo"),
+                runtime.get("gps_time_sync_method"),
+                runtime.get("gps_time_sync_threshold_s"),
+                runtime.get("gps_time_sync_cooldown_s"),
+            )
     
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-
-        service.start()
-
         if not profile_store.list():
             profile_store.create(
                 {
@@ -1083,6 +1232,9 @@ def create_app(args):
                     "widgets": [],
                 }
             )
+
+        apply_active_profile_runtime()
+        service.start()
 
         async def publisher_loop():
             last_seq = -1
@@ -1136,6 +1288,17 @@ def create_app(args):
         version="1.0",
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def no_cache_ui_assets(request: Request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path in {"/", "/phone", "/controls", "/phone-controls", "/kiosk-phone", "/kiosk-phone-controls"} or path.startswith("/web/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
+
     app.mount("/web", StaticFiles(directory=str(web_dir)), name="web")
 
 
@@ -1143,6 +1306,26 @@ def create_app(args):
     @app.get("/")
     async def root():
         return FileResponse(web_dir / "index.html")
+
+    @app.get("/phone")
+    async def phone_root():
+        return FileResponse(web_dir / "kiosk-phone-20260907.html")
+
+    @app.get("/controls")
+    async def controls_root():
+        return RedirectResponse(url="/?controls=1", status_code=307)
+
+    @app.get("/phone-controls")
+    async def phone_controls_root():
+        return RedirectResponse(url="/kiosk-phone?controls=1", status_code=307)
+
+    @app.get("/kiosk-phone")
+    async def kiosk_phone_root():
+        return FileResponse(web_dir / "kiosk-phone-20260907.html")
+
+    @app.get("/kiosk-phone-controls")
+    async def kiosk_phone_controls_root():
+        return RedirectResponse(url="/kiosk-phone?controls=1", status_code=307)
 
     @app.get("/api/state")
     async def state():
@@ -1155,8 +1338,10 @@ def create_app(args):
                 payload.get("polar_file"),
                 payload.get("speed_source"),
                 payload.get("update_rate"),
+                payload.get("orc_tn_factor"),
                 payload.get("damping_enabled"),
                 payload.get("damping_tau_s"),
+                payload.get("damping_factors"),
                 payload.get("gps_time_sync_enabled"),
                 payload.get("gps_time_sync_use_sudo"),
                 payload.get("gps_time_sync_method"),
@@ -1272,6 +1457,7 @@ def parse_args():
     ap.add_argument("--bsp-offset", type=float, default=0.0)
     ap.add_argument("--depth-scale", type=float, default=0.01)
     ap.add_argument("--update-rate", type=float, default=1.0, help="Dashboard update rate in Hz")
+    ap.add_argument("--orc-tn-factor", type=float, default=1.0, help="Scale factor for ORC target speeds (0.5..1.5)")
     ap.add_argument("--damping-enabled", action="store_true", help="Enable PT2 damping for calculated polar values")
     ap.add_argument("--damping-tau-s", type=float, default=0.0, help="PT2 damping time constant in seconds")
     ap.add_argument("--gps-time-sync-enabled", action="store_true", help="Enable system time sync from GPS time when available")

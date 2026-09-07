@@ -7,7 +7,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/web/styles.css" />
+    <link rel="stylesheet" href="/web/styles.css?v=20260907c" />
   </head>
   <body>
     <header class="topbar">
@@ -56,6 +56,10 @@
             <input id="updateRate" type="number" min="0.2" max="10" step="0.1" value="1.0" />
           </label>
           <label>
+            ORC TN factor
+            <input id="orcTnFactor" type="number" min="0.5" max="1.5" step="0.01" value="1.0" />
+          </label>
+          <label>
             PT2 Damping
             <select id="dampingEnabled">
               <option value="off">Off</option>
@@ -65,6 +69,30 @@
           <label>
             PT2 Tau (s)
             <input id="dampingTau" type="number" min="0" max="30" step="0.1" value="0.0" />
+          </label>
+          <label>
+            Damping Factor TBS
+            <input id="dampingFactorTbs" type="number" min="0" max="8" step="0.1" value="1.0" />
+          </label>
+          <label>
+            Damping Factor Polar %
+            <input id="dampingFactorPolar" type="number" min="0" max="8" step="0.1" value="1.0" />
+          </label>
+          <label>
+            Damping Factor Actual VMG
+            <input id="dampingFactorActualVmg" type="number" min="0" max="8" step="0.1" value="1.0" />
+          </label>
+          <label>
+            Damping Factor Target TWA
+            <input id="dampingFactorTargetTwa" type="number" min="0" max="8" step="0.1" value="0.0" />
+          </label>
+          <label>
+            Damping Factor Target Speed
+            <input id="dampingFactorTargetSpeed" type="number" min="0" max="8" step="0.1" value="0.0" />
+          </label>
+          <label>
+            Damping Factor Target VMG
+            <input id="dampingFactorTargetVmg" type="number" min="0" max="8" step="0.1" value="0.0" />
           </label>
           <label>
             GPS Time Sync
@@ -103,8 +131,19 @@
         <h2>Widget Configuration</h2>
         <p>Toggle and reorder widgets to decide exactly what appears on screen.</p>
         <div id="widgetConfig"></div>
-        <h2>iPhone 3-Row Layout</h2>
-        <p>Select one widget for each portrait row.</p>
+        <h2>Phone Portrait Layout</h2>
+        <p>Select 1-4 rows and choose one widget for each active portrait row.</p>
+        <div class="row-selectors">
+          <label>
+            Number of rows
+            <select id="phoneRowCount">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3</option>
+              <option value="4">4</option>
+            </select>
+          </label>
+        </div>
         <div class="row-selectors">
           <label>
             Row 1
@@ -117,6 +156,10 @@
           <label>
             Row 3
             <select id="phoneRow3"></select>
+          </label>
+          <label>
+            Row 4
+            <select id="phoneRow4"></select>
           </label>
         </div>
 
@@ -183,6 +226,6 @@
       </div>
     </template>
 
-    <script src="/web/app.js"></script>
+    <script src="/web/app.js?v=20260907c"></script>
   </body>
 </html>

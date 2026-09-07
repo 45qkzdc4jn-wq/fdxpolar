@@ -1,0 +1,38 @@
+{
+  "profiles": [
+    {
+      "id": "83b4d20eda",
+      "name": "Default",
+      "widgets": [],
+      "phone_rows": [
+        "tws",
+        "twa",
+        "polar_percent"
+      ],
+      "runtime_config": {
+        "polar_file": "",
+        "speed_source": "bsp",
+        "update_rate": 1.0,
+        "damping_enabled": false,
+        "damping_tau_s": 0.0,
+        "gps_time_sync_enabled": false,
+        "gps_time_sync_use_sudo": false,
+        "gps_time_sync_method": "date",
+        "gps_time_sync_threshold_s": 2.0,
+        "gps_time_sync_cooldown_s": 300.0
+      },
+      "appearance_config": {
+        "theme_mode": "day"
+      },
+      "dashboard_layout": {
+        "columns": 0,
+        "rows": 0,
+        "box_width": 320,
+        "box_height": 190
+      },
+      "created_at": "2026-09-07T16:40:45.521744+00:00",
+      "updated_at": "2026-09-07T16:40:45.521757+00:00"
+    }
+  ],
+  "active_profile_id": "83b4d20eda"
+}

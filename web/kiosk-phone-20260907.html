@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FDX Polar Live Dashboard</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="/web/styles-kiosk-20260907.css?v=20260907c" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>FDX Polar Live</h1>
+        <p id="connection">Connecting...</p>
+      </div>
+    </header>
+
+    <main>
+      <section class="panel profile-panel">
+        <h2>View Profiles</h2>
+        <div class="row">
+          <select id="profileSelect"></select>
+          <button id="loadProfile">Load</button>
+          <button id="newProfile">New</button>
+          <button id="saveProfile">Save</button>
+          <button id="deleteProfile" class="danger">Delete</button>
+        </div>
+        <label>
+          Profile name
+          <input id="profileName" type="text" placeholder="e.g. Racing" />
+        </label>
+      </section>
+
+      <section class="panel config-panel">
+        <h2>Connection Diagnostics</h2>
+        <div id="connDiagnostics" class="diag-panel">Waiting for data...</div>
+
+        <h2>Runtime Settings</h2>
+        <p>Select active polar and runtime behavior for live calculations.</p>
+        <div class="row-selectors">
+          <label>
+            Polar file
+            <select id="polarFile"></select>
+          </label>
+          <label>
+            Speed source
+            <select id="speedSource">
+              <option value="bsp">BSP</option>
+              <option value="sog">SOG</option>
+            </select>
+          </label>
+          <label>
+            Refresh Hz
+            <input id="updateRate" type="number" min="0.2" max="10" step="0.1" value="1.0" />
+          </label>
+          <label>
+            ORC TN factor
+            <input id="orcTnFactor" type="number" min="0.5" max="1.5" step="0.01" value="1.0" />
+          </label>
+          <label>
+            PT2 Damping
+            <select id="dampingEnabled">
+              <option value="off">Off</option>
+              <option value="on">On</option>
+            </select>
+          </label>
+          <label>
+            PT2 Tau (s)
+            <input id="dampingTau" type="number" min="0" max="30" step="0.1" value="0.0" />
+          </label>
+          <label>
+            Damping Factor TBS
+            <input id="dampingFactorTbs" type="number" min="0" max="8" step="0.1" value="1.0" />
+          </label>
+          <label>
+            Damping Factor Polar %
+            <input id="dampingFactorPolar" type="number" min="0" max="8" step="0.1" value="1.0" />
+          </label>
+          <label>
+            Damping Factor Actual VMG
+            <input id="dampingFactorActualVmg" type="number" min="0" max="8" step="0.1" value="1.0" />
+          </label>
+          <label>
+            Damping Factor Target TWA
+            <input id="dampingFactorTargetTwa" type="number" min="0" max="8" step="0.1" value="0.0" />
+          </label>
+          <label>
+            Damping Factor Target Speed
+            <input id="dampingFactorTargetSpeed" type="number" min="0" max="8" step="0.1" value="0.0" />
+          </label>
+          <label>
+            Damping Factor Target VMG
+            <input id="dampingFactorTargetVmg" type="number" min="0" max="8" step="0.1" value="0.0" />
+          </label>
+          <label>
+            GPS Time Sync
+            <select id="gpsTimeSyncEnabled">
+              <option value="off">Off</option>
+              <option value="on">On</option>
+            </select>
+          </label>
+          <label>
+            GPS Sync via sudo
+            <select id="gpsTimeSyncUseSudo">
+              <option value="off">Off</option>
+              <option value="on">On</option>
+            </select>
+          </label>
+          <label>
+            GPS Sync Method
+            <select id="gpsTimeSyncMethod">
+              <option value="date">date</option>
+              <option value="timedatectl">timedatectl</option>
+            </select>
+          </label>
+          <label>
+            GPS Sync Threshold (s)
+            <input id="gpsTimeSyncThreshold" type="number" min="0.5" max="120" step="0.1" value="2.0" />
+          </label>
+          <label>
+            GPS Sync Cooldown (s)
+            <input id="gpsTimeSyncCooldown" type="number" min="5" max="86400" step="1" value="300" />
+          </label>
+        </div>
+        <div class="row">
+          <button id="applyRuntime">Apply Runtime</button>
+        </div>
+
+        <h2>Widget Configuration</h2>
+        <p>Toggle and reorder widgets to decide exactly what appears on screen.</p>
+        <div id="widgetConfig"></div>
+        <h2>Phone Portrait Layout</h2>
+        <p>Select 1-4 rows and choose one widget for each active portrait row.</p>
+        <div class="row-selectors">
+          <label>
+            Number of rows
+            <select id="phoneRowCount">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3</option>
+              <option value="4">4</option>
+            </select>
+          </label>
+        </div>
+        <div class="row-selectors">
+          <label>
+            Row 1
+            <select id="phoneRow1"></select>
+          </label>
+          <label>
+            Row 2
+            <select id="phoneRow2"></select>
+          </label>
+          <label>
+            Row 3
+            <select id="phoneRow3"></select>
+          </label>
+          <label>
+            Row 4
+            <select id="phoneRow4"></select>
+          </label>
+        </div>
+
+        <h2>Grid Layout</h2>
+        <p>Customize columns, rows, and box size so long values are fully visible.</p>
+        <div class="row-selectors">
+          <label>
+            Columns (0 = auto)
+            <input id="gridColumns" type="number" min="0" max="8" step="1" value="0" />
+          </label>
+          <label>
+            Rows (0 = auto)
+            <input id="gridRows" type="number" min="0" max="12" step="1" value="0" />
+          </label>
+          <label>
+            Box width px
+            <input id="boxWidth" type="number" min="180" max="1200" step="10" value="320" />
+          </label>
+          <label>
+            Box height px
+            <input id="boxHeight" type="number" min="120" max="800" step="10" value="190" />
+          </label>
+        </div>
+
+        <h2>Appearance</h2>
+        <p>Choose theme and value colors for better readability day and night.</p>
+        <div class="row-selectors">
+          <label>
+            Theme
+            <select id="themeMode">
+              <option value="day">Day</option>
+              <option value="night">Night</option>
+            </select>
+          </label>
+        </div>
+
+        <h2>CSV Logging</h2>
+        <p>Start/stop CSV logging and choose output file name.</p>
+        <div class="row">
+          <label>
+            File name
+            <input id="logFileName" type="text" value="logs/live_values.csv" />
+          </label>
+        </div>
+        <div class="row">
+          <button id="logStart">Start Logging</button>
+          <button id="logStop" class="danger">Stop Logging</button>
+          <span id="logStatus" class="sub">Logging: unknown</span>
+        </div>
+      </section>
+
+      <section id="dashboard" class="dashboard"></section>
+    </main>
+
+    <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
+
+    <template id="widgetRowTemplate">
+      <div class="widget-row">
+        <input type="checkbox" class="widget-enabled" />
+        <span class="widget-label"></span>
+        <label class="widget-color-wrap">Color <input type="color" class="widget-color" value="#0369a1" /></label>
+        <button class="small up">Up</button>
+        <button class="small down">Down</button>
+      </div>
+    </template>
+
+    <script src="/web/app-kiosk-20260907.js?v=20260907c"></script>
+  </body>
+</html>

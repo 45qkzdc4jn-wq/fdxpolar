@@ -39,8 +39,17 @@ const defaultRuntimeConfig = {
   polar_file: "",
   speed_source: "bsp",
   update_rate: 1.0,
+  orc_tn_factor: 1.0,
   damping_enabled: false,
   damping_tau_s: 0.0,
+  damping_factors: {
+    tbs_kn: 1.0,
+    polar_percent: 1.0,
+    actual_vmg_kn: 1.0,
+    target_twa_deg: 0.0,
+    target_speed_kn: 0.0,
+    target_vmg_kn: 0.0
+  },
   gps_time_sync_enabled: false,
   gps_time_sync_use_sudo: false,
   gps_time_sync_method: "date",
@@ -77,16 +86,25 @@ const profileName = document.getElementById("profileName");
 const polarFileInput = document.getElementById("polarFile");
 const speedSourceInput = document.getElementById("speedSource");
 const updateRateInput = document.getElementById("updateRate");
+const orcTnFactorInput = document.getElementById("orcTnFactor");
 const dampingEnabledInput = document.getElementById("dampingEnabled");
 const dampingTauInput = document.getElementById("dampingTau");
+const dampingFactorTbsInput = document.getElementById("dampingFactorTbs");
+const dampingFactorPolarInput = document.getElementById("dampingFactorPolar");
+const dampingFactorActualVmgInput = document.getElementById("dampingFactorActualVmg");
+const dampingFactorTargetTwaInput = document.getElementById("dampingFactorTargetTwa");
+const dampingFactorTargetSpeedInput = document.getElementById("dampingFactorTargetSpeed");
+const dampingFactorTargetVmgInput = document.getElementById("dampingFactorTargetVmg");
 const gpsTimeSyncEnabledInput = document.getElementById("gpsTimeSyncEnabled");
 const gpsTimeSyncUseSudoInput = document.getElementById("gpsTimeSyncUseSudo");
 const gpsTimeSyncMethodInput = document.getElementById("gpsTimeSyncMethod");
 const gpsTimeSyncThresholdInput = document.getElementById("gpsTimeSyncThreshold");
 const gpsTimeSyncCooldownInput = document.getElementById("gpsTimeSyncCooldown");
+const phoneRowCountInput = document.getElementById("phoneRowCount");
 const phoneRow1 = document.getElementById("phoneRow1");
 const phoneRow2 = document.getElementById("phoneRow2");
 const phoneRow3 = document.getElementById("phoneRow3");
+const phoneRow4 = document.getElementById("phoneRow4");
 const gridColumnsInput = document.getElementById("gridColumns");
 const gridRowsInput = document.getElementById("gridRows");
 const boxWidthInput = document.getElementById("boxWidth");
@@ -99,7 +117,26 @@ const logStartBtn = document.getElementById("logStart");
 const logStopBtn = document.getElementById("logStop");
 const toastHost = document.getElementById("toastHost");
 
-const showControls = new URLSearchParams(window.location.search).get("controls") === "1";
+const queryParams = new URLSearchParams(window.location.search);
+const normalizedPath = String(window.location.pathname || "/").replace(/\/+$/, "") || "/";
+
+function isEnabledQueryFlag(name) {
+  const raw = String(queryParams.get(name) || "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
+}
+
+const pathControlsMode = normalizedPath === "/controls"
+  || normalizedPath === "/phone-controls"
+  || normalizedPath === "/kiosk-phone-controls";
+const pathPhoneMode = normalizedPath === "/phone"
+  || normalizedPath === "/phone-controls"
+  || normalizedPath === "/kiosk-phone"
+  || normalizedPath === "/kiosk-phone-controls";
+
+const showControls = isEnabledQueryFlag("controls") || pathControlsMode;
+const forcePhoneRows = isEnabledQueryFlag("phone")
+  || String(queryParams.get("layout") || "").trim().toLowerCase() === "phone"
+  || pathPhoneMode;
 if (!showControls) {
   document.body.classList.add("clean-view");
 }
@@ -111,8 +148,15 @@ function isEditingRuntimeInputs() {
   return active === polarFileInput
     || active === speedSourceInput
     || active === updateRateInput
+    || active === orcTnFactorInput
     || active === dampingEnabledInput
     || active === dampingTauInput
+    || active === dampingFactorTbsInput
+    || active === dampingFactorPolarInput
+    || active === dampingFactorActualVmgInput
+    || active === dampingFactorTargetTwaInput
+    || active === dampingFactorTargetSpeedInput
+    || active === dampingFactorTargetVmgInput
     || active === gpsTimeSyncEnabledInput
     || active === gpsTimeSyncUseSudoInput
     || active === gpsTimeSyncMethodInput
@@ -134,6 +178,18 @@ function clampNumber(value, fallback, min, max) {
   return Math.max(min, Math.min(max, parsed));
 }
 
+function normalizeDampingFactors(raw) {
+  const source = raw && typeof raw === "object" ? raw : {};
+  return {
+    tbs_kn: clampNumber(source.tbs_kn, defaultRuntimeConfig.damping_factors.tbs_kn, 0, 8),
+    polar_percent: clampNumber(source.polar_percent, defaultRuntimeConfig.damping_factors.polar_percent, 0, 8),
+    actual_vmg_kn: clampNumber(source.actual_vmg_kn, defaultRuntimeConfig.damping_factors.actual_vmg_kn, 0, 8),
+    target_twa_deg: clampNumber(source.target_twa_deg, defaultRuntimeConfig.damping_factors.target_twa_deg, 0, 8),
+    target_speed_kn: clampNumber(source.target_speed_kn, defaultRuntimeConfig.damping_factors.target_speed_kn, 0, 8),
+    target_vmg_kn: clampNumber(source.target_vmg_kn, defaultRuntimeConfig.damping_factors.target_vmg_kn, 0, 8)
+  };
+}
+
 function normalizeRuntimeConfig(raw) {
   const source = raw && typeof raw === "object" ? raw : {};
   const speed = source.speed_source === "sog" ? "sog" : "bsp";
@@ -143,8 +199,10 @@ function normalizeRuntimeConfig(raw) {
     polar_file: polarFile,
     speed_source: speed,
     update_rate: clampNumber(source.update_rate, defaultRuntimeConfig.update_rate, 0.2, 10),
+    orc_tn_factor: clampNumber(source.orc_tn_factor, defaultRuntimeConfig.orc_tn_factor, 0.5, 1.5),
     damping_enabled: Boolean(source.damping_enabled),
     damping_tau_s: clampNumber(source.damping_tau_s, defaultRuntimeConfig.damping_tau_s, 0, 30),
+    damping_factors: normalizeDampingFactors(source.damping_factors),
     gps_time_sync_enabled: Boolean(source.gps_time_sync_enabled),
     gps_time_sync_use_sudo: Boolean(source.gps_time_sync_use_sudo),
     gps_time_sync_method: gpsSyncMethod,
@@ -248,8 +306,17 @@ function collectRuntimeConfigFromInputs() {
     polar_file: polarFileInput ? polarFileInput.value : defaultRuntimeConfig.polar_file,
     speed_source: speedSourceInput ? speedSourceInput.value : defaultRuntimeConfig.speed_source,
     update_rate: updateRateInput ? updateRateInput.value : defaultRuntimeConfig.update_rate,
+    orc_tn_factor: orcTnFactorInput ? orcTnFactorInput.value : defaultRuntimeConfig.orc_tn_factor,
     damping_enabled: dampingEnabledInput ? dampingEnabledInput.value === "on" : defaultRuntimeConfig.damping_enabled,
     damping_tau_s: dampingTauInput ? dampingTauInput.value : defaultRuntimeConfig.damping_tau_s,
+    damping_factors: {
+      tbs_kn: dampingFactorTbsInput ? dampingFactorTbsInput.value : defaultRuntimeConfig.damping_factors.tbs_kn,
+      polar_percent: dampingFactorPolarInput ? dampingFactorPolarInput.value : defaultRuntimeConfig.damping_factors.polar_percent,
+      actual_vmg_kn: dampingFactorActualVmgInput ? dampingFactorActualVmgInput.value : defaultRuntimeConfig.damping_factors.actual_vmg_kn,
+      target_twa_deg: dampingFactorTargetTwaInput ? dampingFactorTargetTwaInput.value : defaultRuntimeConfig.damping_factors.target_twa_deg,
+      target_speed_kn: dampingFactorTargetSpeedInput ? dampingFactorTargetSpeedInput.value : defaultRuntimeConfig.damping_factors.target_speed_kn,
+      target_vmg_kn: dampingFactorTargetVmgInput ? dampingFactorTargetVmgInput.value : defaultRuntimeConfig.damping_factors.target_vmg_kn
+    },
     gps_time_sync_enabled: gpsTimeSyncEnabledInput ? gpsTimeSyncEnabledInput.value === "on" : defaultRuntimeConfig.gps_time_sync_enabled,
     gps_time_sync_use_sudo: gpsTimeSyncUseSudoInput ? gpsTimeSyncUseSudoInput.value === "on" : defaultRuntimeConfig.gps_time_sync_use_sudo,
     gps_time_sync_method: gpsTimeSyncMethodInput ? gpsTimeSyncMethodInput.value : defaultRuntimeConfig.gps_time_sync_method,
@@ -372,12 +439,36 @@ function syncRuntimeInputsFromState(state) {
     updateRateInput.value = String(state.update_rate);
   }
 
+  if (orcTnFactorInput && document.activeElement !== orcTnFactorInput && state.orc_tn_factor !== undefined && state.orc_tn_factor !== null) {
+    orcTnFactorInput.value = String(state.orc_tn_factor);
+  }
+
   if (dampingEnabledInput && state.damping_enabled !== undefined && state.damping_enabled !== null) {
     dampingEnabledInput.value = state.damping_enabled ? "on" : "off";
   }
 
   if (dampingTauInput && document.activeElement !== dampingTauInput && state.damping_tau_s !== undefined && state.damping_tau_s !== null) {
     dampingTauInput.value = String(state.damping_tau_s);
+  }
+
+  const dampingFactors = normalizeDampingFactors(state.damping_factors);
+  if (dampingFactorTbsInput && document.activeElement !== dampingFactorTbsInput) {
+    dampingFactorTbsInput.value = String(dampingFactors.tbs_kn);
+  }
+  if (dampingFactorPolarInput && document.activeElement !== dampingFactorPolarInput) {
+    dampingFactorPolarInput.value = String(dampingFactors.polar_percent);
+  }
+  if (dampingFactorActualVmgInput && document.activeElement !== dampingFactorActualVmgInput) {
+    dampingFactorActualVmgInput.value = String(dampingFactors.actual_vmg_kn);
+  }
+  if (dampingFactorTargetTwaInput && document.activeElement !== dampingFactorTargetTwaInput) {
+    dampingFactorTargetTwaInput.value = String(dampingFactors.target_twa_deg);
+  }
+  if (dampingFactorTargetSpeedInput && document.activeElement !== dampingFactorTargetSpeedInput) {
+    dampingFactorTargetSpeedInput.value = String(dampingFactors.target_speed_kn);
+  }
+  if (dampingFactorTargetVmgInput && document.activeElement !== dampingFactorTargetVmgInput) {
+    dampingFactorTargetVmgInput.value = String(dampingFactors.target_vmg_kn);
   }
 
   if (gpsTimeSyncEnabledInput && state.gps_time_sync_enabled !== undefined && state.gps_time_sync_enabled !== null) {
@@ -439,8 +530,29 @@ function createCard(title, metric, sub = "") {
 }
 
 function isPhonePortraitClean() {
-  return document.body.classList.contains("clean-view")
-    && window.matchMedia("(max-width: 760px) and (orientation: portrait)").matches;
+  if (!document.body.classList.contains("clean-view")) {
+    return false;
+  }
+
+  if (forcePhoneRows) {
+    return true;
+  }
+
+  const strictMedia = window.matchMedia("(max-width: 760px) and (orientation: portrait)").matches;
+  if (strictMedia) {
+    return true;
+  }
+
+  // Fullscreen/kiosk browsers can expose a wider layout viewport than Firefox/Chrome mobile tabs.
+  const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
+  const viewportWidth = Number(window.innerWidth) || 0;
+  const viewportHeight = Number(window.innerHeight) || 0;
+  const screenWidth = Number(window.screen?.width) || 0;
+  const screenHeight = Number(window.screen?.height) || 0;
+  const shortSide = Math.min(...[viewportWidth, viewportHeight, screenWidth, screenHeight].filter((n) => n > 0));
+  const portraitLike = viewportHeight >= viewportWidth;
+
+  return coarsePointer && portraitLike && shortSide > 0 && shortSide <= 900;
 }
 
 function getWidgetByKey(key) {
@@ -467,13 +579,26 @@ function hydrateWidgets(profileWidgets) {
   return merged;
 }
 
-function normalizePhoneRows(rows) {
-  const defaults = ["tws", "twa", "tbs_kn"];
-  if (!Array.isArray(rows) || rows.length !== 3) return defaults;
-  return rows.map((key, idx) => {
-    if (key === "target_speed_kn") return "tbs_kn";
-    return key || defaults[idx];
-  });
+function normalizePhoneRowCount(value) {
+  return clampInt(value, 3, 1, 4);
+}
+
+function normalizePhoneRows(rows, rowCount = 3) {
+  const count = normalizePhoneRowCount(rowCount);
+  const defaults = ["tws", "twa", "tbs_kn", "polar_percent"];
+  const source = Array.isArray(rows) ? rows : [];
+  const normalized = [];
+
+  for (let idx = 0; idx < count; idx += 1) {
+    const key = source[idx];
+    if (key === "target_speed_kn") {
+      normalized.push("tbs_kn");
+    } else {
+      normalized.push(key || defaults[idx]);
+    }
+  }
+
+  return normalized;
 }
 
 function clampInt(value, fallback, min, max) {
@@ -494,9 +619,10 @@ function normalizeDashboardLayout(layout) {
 
 function applyDashboardLayoutStyles() {
   if (isPhonePortraitClean()) {
-    dashboard.style.gridTemplateColumns = "";
-    dashboard.style.gridTemplateRows = "";
-    dashboard.style.gridAutoRows = "";
+    const portraitRows = Math.max(1, phoneRows.length || 1);
+    dashboard.style.gridTemplateColumns = "1fr";
+    dashboard.style.gridTemplateRows = `repeat(${portraitRows}, minmax(0, 1fr))`;
+    dashboard.style.gridAutoRows = "minmax(0, 1fr)";
     Array.from(dashboard.children).forEach((card) => {
       card.style.minHeight = "";
     });
@@ -548,7 +674,8 @@ function renderLayoutControls() {
 function applyProfileData(profile) {
   profileName.value = profile.name || "";
   widgets = hydrateWidgets(profile.widgets);
-  phoneRows = normalizePhoneRows(profile.phone_rows);
+  const configuredRows = Array.isArray(profile.phone_rows) ? profile.phone_rows.length : 3;
+  phoneRows = normalizePhoneRows(profile.phone_rows, configuredRows);
   dashboardLayout = normalizeDashboardLayout(profile.dashboard_layout);
   profileRuntimeConfig = normalizeRuntimeConfig(profile.runtime_config);
   profileAppearanceConfig = normalizeAppearanceConfig(profile.appearance_config);
@@ -575,7 +702,7 @@ function getProfilePayload() {
   return {
     name: profileName.value.trim() || "Unnamed",
     widgets: widgetsWithColor,
-    phone_rows: phoneRows,
+    phone_rows: [...phoneRows],
     dashboard_layout: dashboardLayout,
     runtime_config: profileRuntimeConfig,
     appearance_config: profileAppearanceConfig
@@ -678,6 +805,10 @@ function renderWidgetCard(w) {
       metricText = fmt(latestState[w.key], 0);
     }
 
+    if (w.key === "target_vmg_kn") {
+      metricText = fmt(latestState[w.key], 3);
+    }
+
     if (w.key === "lat" || w.key === "lon") {
       metricText = fmt(latestState[w.key], 5);
     }
@@ -751,11 +882,36 @@ function renderDashboard() {
 }
 
 function renderPhoneRowSelectors() {
-  const selectors = [phoneRow1, phoneRow2, phoneRow3];
+  const selectors = [phoneRow1, phoneRow2, phoneRow3, phoneRow4];
   const options = widgets.map((w) => ({ value: w.key, label: w.label }));
+  const rowCount = normalizePhoneRowCount(phoneRows.length > 0 ? phoneRows.length : (phoneRowCountInput ? phoneRowCountInput.value : 3));
+  phoneRows = normalizePhoneRows(phoneRows, rowCount);
+
+  if (phoneRowCountInput) {
+    phoneRowCountInput.value = String(rowCount);
+    const onRowCountSelect = () => {
+      const nextCount = normalizePhoneRowCount(phoneRowCountInput.value);
+      if (nextCount === phoneRows.length) return;
+      phoneRows = normalizePhoneRows(phoneRows, nextCount);
+      renderPhoneRowSelectors();
+      renderDashboard();
+      scheduleProfileAutosave();
+    };
+    phoneRowCountInput.oninput = onRowCountSelect;
+    phoneRowCountInput.onchange = onRowCountSelect;
+  }
 
   selectors.forEach((select, idx) => {
     if (!select) return;
+    const wrap = select.closest("label");
+    if (wrap) {
+      wrap.style.display = idx < rowCount ? "flex" : "none";
+    }
+
+    if (idx >= rowCount) {
+      return;
+    }
+
     select.innerHTML = "";
     options.forEach((optData) => {
       const opt = document.createElement("option");
@@ -769,11 +925,14 @@ function renderPhoneRowSelectors() {
       select.value = selectedKey;
     }
 
-    select.onchange = () => {
+    const onRowWidgetSelect = () => {
+      if (phoneRows[idx] === select.value) return;
       phoneRows[idx] = select.value;
       renderDashboard();
       scheduleProfileAutosave();
     };
+    select.oninput = onRowWidgetSelect;
+    select.onchange = onRowWidgetSelect;
   });
 }
 
@@ -964,6 +1123,7 @@ async function applyRuntimeConfig() {
   const polarFile = runtimeConfig.polar_file;
   const speedSource = runtimeConfig.speed_source;
   const updateRate = runtimeConfig.update_rate;
+  const orcTnFactor = runtimeConfig.orc_tn_factor;
   const dampingEnabled = runtimeConfig.damping_enabled;
   const dampingTau = runtimeConfig.damping_tau_s;
   const gpsSyncEnabled = runtimeConfig.gps_time_sync_enabled;
@@ -992,7 +1152,7 @@ async function applyRuntimeConfig() {
     }
 
     showToast(
-      `Runtime updated: ${polarFile || "(default)"}, ${speedSource.toUpperCase()} @ ${updateRate} Hz, PT2 ${dampingEnabled ? `on (${dampingTau}s)` : "off"}, GPS sync ${gpsSyncEnabled ? `on (${gpsSyncMethod}, sudo ${gpsSyncUseSudo ? "on" : "off"}, ${gpsSyncThreshold}s/${gpsSyncCooldown}s)` : "off"}`,
+      `Runtime updated: ${polarFile || "(default)"}, ${speedSource.toUpperCase()} @ ${updateRate} Hz, ORC TN ${orcTnFactor}, PT2 ${dampingEnabled ? `on (${dampingTau}s)` : "off"}, GPS sync ${gpsSyncEnabled ? `on (${gpsSyncMethod}, sudo ${gpsSyncUseSudo ? "on" : "off"}, ${gpsSyncThreshold}s/${gpsSyncCooldown}s)` : "off"}`,
       "ok"
     );
   } catch {
@@ -1118,6 +1278,9 @@ document.getElementById("newProfile").addEventListener("click", () => {
   profileName.value = "";
   widgets = structuredClone(defaultWidgets);
   phoneRows = ["tws", "twa", "tbs_kn"];
+  if (phoneRowCountInput) {
+    phoneRowCountInput.value = "3";
+  }
   dashboardLayout = { ...defaultDashboardLayout };
   profileRuntimeConfig = {
     ...defaultRuntimeConfig,
@@ -1144,7 +1307,14 @@ document.getElementById("applyRuntime").addEventListener("click", applyRuntimeCo
 if (logStartBtn) logStartBtn.addEventListener("click", startLoggingFromUi);
 if (logStopBtn) logStopBtn.addEventListener("click", stopLoggingFromUi);
 
-[polarFileInput, speedSourceInput, updateRateInput, dampingEnabledInput, dampingTauInput, gpsTimeSyncEnabledInput, gpsTimeSyncUseSudoInput, gpsTimeSyncMethodInput, gpsTimeSyncThresholdInput, gpsTimeSyncCooldownInput].forEach((el) => {
+[polarFileInput, speedSourceInput, updateRateInput, orcTnFactorInput, dampingEnabledInput, dampingTauInput, gpsTimeSyncEnabledInput, gpsTimeSyncUseSudoInput, gpsTimeSyncMethodInput, gpsTimeSyncThresholdInput, gpsTimeSyncCooldownInput].forEach((el) => {
+  if (!el) return;
+  el.addEventListener("input", markRuntimeInputsDirty);
+  el.addEventListener("change", markRuntimeInputsDirty);
+  el.addEventListener("focus", markRuntimeInputsDirty);
+});
+
+[dampingFactorTbsInput, dampingFactorPolarInput, dampingFactorActualVmgInput, dampingFactorTargetTwaInput, dampingFactorTargetSpeedInput, dampingFactorTargetVmgInput].forEach((el) => {
   if (!el) return;
   el.addEventListener("input", markRuntimeInputsDirty);
   el.addEventListener("change", markRuntimeInputsDirty);

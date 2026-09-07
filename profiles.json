@@ -74,7 +74,7 @@
           "type": "metric",
           "unit": "kn",
           "enabled": true,
-          "value_color": ""
+          "value_color": "#1a5fb4"
         },
         {
           "key": "polar_percent",
@@ -98,7 +98,7 @@
           "type": "metric",
           "unit": "kn",
           "enabled": true,
-          "value_color": ""
+          "value_color": "#613583"
         },
         {
           "key": "trend_speed",
@@ -219,10 +219,11 @@
         }
       ],
       "created_at": "2026-08-21T18:43:34.579623+00:00",
-      "updated_at": "2026-09-06T07:16:32.665520+00:00",
+      "updated_at": "2026-09-07T19:42:41.370096+00:00",
       "phone_rows": [
         "tbs_kn",
         "polar_percent",
+        "target_vmg_kn",
         "target_twa_deg"
       ],
       "dashboard_layout": {
@@ -232,12 +233,23 @@
         "box_height": 120
       },
       "runtime_config": {
-        "polar_file": "orci_diva.csv",
+        "polar_file": "joint.orc",
         "speed_source": "sog",
         "update_rate": 2.0,
-        "damping_enabled": true,
-        "damping_tau_s": 2.5,
-        "gps_time_sync_enabled": true,
+        "orc_tn_factor": 1.0,
+        "damping_enabled": false,
+        "damping_tau_s": 2.0,
+        "damping_factors": {
+          "tbs_kn": 0.5,
+          "polar_percent": 1.0,
+          "actual_vmg_kn": 1.0,
+          "target_twa_deg": 1.0,
+          "target_speed_kn": 0.0,
+          "target_vmg_kn": 1.0
+        },
+        "gps_time_sync_enabled": false,
+        "gps_time_sync_use_sudo": false,
+        "gps_time_sync_method": "timedatectl",
         "gps_time_sync_threshold_s": 2.0,
         "gps_time_sync_cooldown_s": 300.0
       },

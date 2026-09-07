@@ -85,11 +85,17 @@ Dashboard behavior:
 2. Default view is clean display mode (controls hidden).
 3. Widget visibility and ordering are configurable in configure mode.
 4. Open configure mode with `?controls=1`, for example `http://<server-ip>:8000/?controls=1`.
-5. iPhone portrait mode supports a dedicated 3-row layout with one selected widget per row.
-6. Configure iPhone rows in the `iPhone 3-Row Layout` section in configure mode.
-7. View profiles (including iPhone row selections) are saved in `profiles.json`.
-8. Runtime speed source and update rate can be changed from the UI in configure mode.
-9. CSV logging can be started/stopped from configure mode, and log file name can be set at runtime.
+5. Force phone portrait rows with `?phone=1` (or `?layout=phone`) for fullscreen/kiosk browsers that do not report phone viewport/orientation correctly.
+6. Dedicated fullscreen phone URL without query params: `http://<server-ip>:8000/phone`.
+7. `/phone` uses the fullscreen-safe kiosk entrypoint.
+8. Equivalent direct kiosk URL: `http://<server-ip>:8000/kiosk-phone`.
+9. Dedicated fullscreen phone configure URL: `http://<server-ip>:8000/phone-controls`.
+10. iPhone portrait mode supports a dedicated 1-4 row layout with one selected widget per row.
+11. Configure phone rows in the `Phone Portrait Layout` section in configure mode.
+12. View profiles (including phone row selections) are saved in `profiles.json`.
+13. Runtime speed source, ORC TN factor, base damping tau, and per-value damping factors can be changed from the UI in configure mode.
+14. CSV logging can be started/stopped from configure mode, and log file name can be set at runtime.
+15. Polar file picker supports `.csv`, `.orc` (comma-separated ORC table), and `.nxp` files.
 
 Additional identified values available as widgets in configure mode include:
 
