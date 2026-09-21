@@ -9,7 +9,9 @@ const defaultWidgets = [
   { key: "sog", label: "Speed Over Ground", type: "metric", unit: "kn", enabled: false },
   { key: "selected_speed_kn", label: "Selected Speed", type: "metric", unit: "kn", enabled: false },
   { key: "cog", label: "Course Over Ground", type: "metric", unit: "deg", enabled: false },
+  { key: "gwd_deg", label: "Ground Wind Direction", type: "metric", unit: "deg", enabled: false },
   { key: "dep", label: "Depth", type: "metric", unit: "m", enabled: false },
+  { key: "temp_c", label: "Temperature", type: "metric", unit: "C", enabled: false },
   { key: "lat", label: "Latitude", type: "metric", unit: "deg", enabled: false },
   { key: "lon", label: "Longitude", type: "metric", unit: "deg", enabled: false },
   { key: "lat_raw", label: "Latitude Raw", type: "metric", unit: "", enabled: false },
@@ -17,6 +19,7 @@ const defaultWidgets = [
   { key: "gps_time", label: "GPS Time", type: "metric", unit: "", enabled: false },
   { key: "tbs_kn", label: "TBS", type: "metric", unit: "kn", enabled: true },
   { key: "polar_percent", label: "Polar %", type: "metric", unit: "%", enabled: true },
+  { key: "vmg_percent", label: "VMG %", type: "metric", unit: "%", enabled: false },
   { key: "target_speed_kn", label: "Target Speed", type: "metric", unit: "kn", enabled: false },
   { key: "target_twa_deg", label: "Target TWA", type: "metric", unit: "deg", enabled: false },
   { key: "actual_vmg_kn", label: "Actual VMG", type: "metric", unit: "kn", enabled: true },
@@ -34,6 +37,36 @@ const defaultDashboardLayout = {
   box_width: 320,
   box_height: 190
 };
+
+const defaultLogFields = [
+  "updated_at",
+  "aws",
+  "aws_kn",
+  "awa",
+  "tws",
+  "tws_kn",
+  "twa",
+  "bsp",
+  "sog",
+  "selected_speed_kn",
+  "cog",
+  "gwd_deg",
+  "dep",
+  "temp_c",
+  "lat",
+  "lon",
+  "lat_raw",
+  "lon_raw",
+  "gps_time",
+  "mode",
+  "tbs_kn",
+  "polar_percent",
+  "vmg_percent",
+  "actual_vmg_kn",
+  "target_twa_deg",
+  "target_speed_kn",
+  "target_vmg_kn"
+];
 
 const defaultRuntimeConfig = {
   polar_file: "",
@@ -54,7 +87,8 @@ const defaultRuntimeConfig = {
   gps_time_sync_use_sudo: false,
   gps_time_sync_method: "date",
   gps_time_sync_threshold_s: 2.0,
-  gps_time_sync_cooldown_s: 300.0
+  gps_time_sync_cooldown_s: 300.0,
+  log_fields: [...defaultLogFields]
 };
 
 const defaultAppearanceConfig = {
@@ -77,6 +111,7 @@ let profileAutosavePending = false;
 let profileSyncTimer = null;
 let runtimeInputsDirty = false;
 let availablePolarFiles = [];
+let availableLogFields = [...defaultLogFields];
 
 const dashboard = document.getElementById("dashboard");
 const widgetConfig = document.getElementById("widgetConfig");
@@ -111,7 +146,13 @@ const boxWidthInput = document.getElementById("boxWidth");
 const boxHeightInput = document.getElementById("boxHeight");
 const themeModeInput = document.getElementById("themeMode");
 const connDiagnostics = document.getElementById("connDiagnostics");
+const maxValuesPanel = document.getElementById("maxValuesPanel");
+const maxValuesResetRamBtn = document.getElementById("maxValuesResetRam");
+const maxValuesResetPersistentBtn = document.getElementById("maxValuesResetPersistent");
 const logFileNameInput = document.getElementById("logFileName");
+const logFieldList = document.getElementById("logFieldList");
+const logFieldsSelectAllBtn = document.getElementById("logFieldsSelectAll");
+const logFieldsClearAllBtn = document.getElementById("logFieldsClearAll");
 const logStatus = document.getElementById("logStatus");
 const logStartBtn = document.getElementById("logStart");
 const logStopBtn = document.getElementById("logStop");
@@ -145,6 +186,7 @@ const THEME_STORAGE_KEY = "fdxpolar.theme_mode";
 
 function isEditingRuntimeInputs() {
   const active = document.activeElement;
+  const editingLogFields = Boolean(logFieldList && active && logFieldList.contains(active));
   return active === polarFileInput
     || active === speedSourceInput
     || active === updateRateInput
@@ -161,7 +203,8 @@ function isEditingRuntimeInputs() {
     || active === gpsTimeSyncUseSudoInput
     || active === gpsTimeSyncMethodInput
     || active === gpsTimeSyncThresholdInput
-    || active === gpsTimeSyncCooldownInput;
+    || active === gpsTimeSyncCooldownInput
+    || editingLogFields;
 }
 
 function markRuntimeInputsDirty() {
@@ -190,6 +233,24 @@ function normalizeDampingFactors(raw) {
   };
 }
 
+function normalizeLogFields(raw, allowed = availableLogFields) {
+  const source = Array.isArray(raw) ? raw : defaultLogFields;
+  const fallback = allowed.length ? allowed : defaultLogFields;
+  const allowedSet = new Set(fallback);
+  const seen = new Set();
+  const normalized = [];
+
+  source.forEach((item) => {
+    const key = String(item || "").trim();
+    if (allowedSet.has(key) && !seen.has(key)) {
+      normalized.push(key);
+      seen.add(key);
+    }
+  });
+
+  return normalized.length ? normalized : [...fallback];
+}
+
 function normalizeRuntimeConfig(raw) {
   const source = raw && typeof raw === "object" ? raw : {};
   const speed = source.speed_source === "sog" ? "sog" : "bsp";
@@ -207,7 +268,8 @@ function normalizeRuntimeConfig(raw) {
     gps_time_sync_use_sudo: Boolean(source.gps_time_sync_use_sudo),
     gps_time_sync_method: gpsSyncMethod,
     gps_time_sync_threshold_s: clampNumber(source.gps_time_sync_threshold_s, defaultRuntimeConfig.gps_time_sync_threshold_s, 0.5, 120),
-    gps_time_sync_cooldown_s: clampNumber(source.gps_time_sync_cooldown_s, defaultRuntimeConfig.gps_time_sync_cooldown_s, 5, 86400)
+    gps_time_sync_cooldown_s: clampNumber(source.gps_time_sync_cooldown_s, defaultRuntimeConfig.gps_time_sync_cooldown_s, 5, 86400),
+    log_fields: normalizeLogFields(source.log_fields)
   };
 }
 
@@ -284,6 +346,67 @@ function renderConnectionDiagnostics(state) {
   connDiagnostics.textContent = buildConnectionDiagnostics(state || latestState || {});
 }
 
+function formatMaxValue(value, decimals = 2) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "-";
+  return Number(value).toFixed(decimals);
+}
+
+function renderMaxValuesPanel(state) {
+  if (!maxValuesPanel) return;
+  const source = state || latestState || {};
+  const ram = source.max_values_ram || {};
+  const persistent = source.max_values_persistent || {};
+
+  const lines = [
+    "Persistent:",
+    `  TWS m/s: ${formatMaxValue(persistent.tws, 2)}    SOG kn: ${formatMaxValue(persistent.sog, 2)}`,
+    `  BSP kn:  ${formatMaxValue(persistent.bsp, 2)}    VMG kn: ${formatMaxValue(persistent.actual_vmg_kn, 2)}`,
+    "RAM (this boot):",
+    `  TWS m/s: ${formatMaxValue(ram.tws, 2)}    SOG kn: ${formatMaxValue(ram.sog, 2)}`,
+    `  BSP kn:  ${formatMaxValue(ram.bsp, 2)}    VMG kn: ${formatMaxValue(ram.actual_vmg_kn, 2)}`,
+  ];
+  maxValuesPanel.textContent = lines.join("\n");
+}
+
+async function refreshMaxValuesStatus() {
+  try {
+    const res = await fetch("/api/max-values");
+    if (!res.ok) return;
+    const data = await res.json();
+    latestState = {
+      ...latestState,
+      max_values_ram: data.ram || {},
+      max_values_persistent: data.persistent || {}
+    };
+    renderMaxValuesPanel(latestState);
+  } catch {
+    // Leave last known values.
+  }
+}
+
+async function resetMaxValues(scope) {
+  const endpoint = scope === "persistent" ? "/api/max-values/reset-persistent" : "/api/max-values/reset-ram";
+  try {
+    const response = await fetch(endpoint, { method: "POST" });
+    if (!response.ok) {
+      const detail = await parseErrorResponse(response);
+      showToast(`Max reset failed: ${detail}`, "err");
+      return;
+    }
+    const data = await response.json();
+    const values = data.max_values || {};
+    latestState = {
+      ...latestState,
+      max_values_ram: values.ram || {},
+      max_values_persistent: values.persistent || {}
+    };
+    renderMaxValuesPanel(latestState);
+    showToast(scope === "persistent" ? "Persistent max values reset" : "RAM max values reset", "ok");
+  } catch {
+    showToast("Max reset failed: network error", "err");
+  }
+}
+
 function saveThemeModeToStorage(themeMode) {
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, themeMode);
@@ -299,6 +422,60 @@ function loadThemeModeFromStorage() {
   } catch {
     return "day";
   }
+}
+
+function getLogFieldLabel(field) {
+  const widget = defaultWidgets.find((w) => w.key === field);
+  if (widget) {
+    return widget.unit ? `${widget.label} (${widget.unit})` : widget.label;
+  }
+  if (field === "updated_at") return "Timestamp";
+  if (field === "mode") return "Polar Mode";
+  return field;
+}
+
+function renderLogFieldSelector(selectedFields, options = availableLogFields) {
+  if (!logFieldList) return;
+
+  const allowed = Array.isArray(options) && options.length ? options : defaultLogFields;
+  const selected = new Set(normalizeLogFields(selectedFields, allowed));
+  logFieldList.innerHTML = "";
+
+  allowed.forEach((field) => {
+    const item = document.createElement("label");
+    item.className = "log-field-item";
+
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = field;
+    checkbox.checked = selected.has(field);
+    checkbox.addEventListener("change", markRuntimeInputsDirty);
+
+    const text = document.createElement("span");
+    text.textContent = getLogFieldLabel(field);
+
+    item.appendChild(checkbox);
+    item.appendChild(text);
+    logFieldList.appendChild(item);
+  });
+}
+
+function collectSelectedLogFieldsFromUi() {
+  if (!logFieldList) return normalizeLogFields(profileRuntimeConfig.log_fields);
+
+  const selected = Array.from(logFieldList.querySelectorAll('input[type="checkbox"]:checked'))
+    .map((el) => String(el.value || "").trim())
+    .filter(Boolean);
+
+  return normalizeLogFields(selected);
+}
+
+function setAllLogFieldCheckboxes(checked) {
+  if (!logFieldList) return;
+  Array.from(logFieldList.querySelectorAll('input[type="checkbox"]')).forEach((el) => {
+    el.checked = checked;
+  });
+  runtimeInputsDirty = true;
 }
 
 function collectRuntimeConfigFromInputs() {
@@ -321,7 +498,8 @@ function collectRuntimeConfigFromInputs() {
     gps_time_sync_use_sudo: gpsTimeSyncUseSudoInput ? gpsTimeSyncUseSudoInput.value === "on" : defaultRuntimeConfig.gps_time_sync_use_sudo,
     gps_time_sync_method: gpsTimeSyncMethodInput ? gpsTimeSyncMethodInput.value : defaultRuntimeConfig.gps_time_sync_method,
     gps_time_sync_threshold_s: gpsTimeSyncThresholdInput ? gpsTimeSyncThresholdInput.value : defaultRuntimeConfig.gps_time_sync_threshold_s,
-    gps_time_sync_cooldown_s: gpsTimeSyncCooldownInput ? gpsTimeSyncCooldownInput.value : defaultRuntimeConfig.gps_time_sync_cooldown_s
+    gps_time_sync_cooldown_s: gpsTimeSyncCooldownInput ? gpsTimeSyncCooldownInput.value : defaultRuntimeConfig.gps_time_sync_cooldown_s,
+    log_fields: collectSelectedLogFieldsFromUi()
   });
 }
 
@@ -489,6 +667,10 @@ function syncRuntimeInputsFromState(state) {
 
   if (gpsTimeSyncCooldownInput && document.activeElement !== gpsTimeSyncCooldownInput && state.gps_time_sync_cooldown_s !== undefined && state.gps_time_sync_cooldown_s !== null) {
     gpsTimeSyncCooldownInput.value = String(state.gps_time_sync_cooldown_s);
+  }
+
+  if (state.log_fields !== undefined) {
+    renderLogFieldSelector(normalizeLogFields(state.log_fields));
   }
 }
 
@@ -790,11 +972,19 @@ function renderWidgetCard(w) {
     const valueColor = normalizeHexColor(w.value_color);
 
     if (w.key === "polar_percent") {
+      metricText = fmt(latestState[w.key], 0);
+    }
+
+    if (w.key === "vmg_percent") {
+      metricText = fmt(latestState[w.key], 0);
+    }
+
+    if (w.key === "tbs_kn") {
       metricText = fmt(latestState[w.key], 1);
     }
 
     if (w.key === "awa") {
-      metricText = fmtWindAngle(latestState[w.key], 1);
+      metricText = fmtWindAngle(latestState[w.key], 0);
     }
 
     if (w.key === "twa") {
@@ -805,12 +995,20 @@ function renderWidgetCard(w) {
       metricText = fmt(latestState[w.key], 0);
     }
 
+    if (w.key === "gwd_deg") {
+      metricText = fmt(latestState[w.key], 0);
+    }
+
     if (w.key === "target_vmg_kn") {
-      metricText = fmt(latestState[w.key], 3);
+      metricText = fmt(latestState[w.key], 2);
     }
 
     if (w.key === "lat" || w.key === "lon") {
       metricText = fmt(latestState[w.key], 5);
+    }
+
+    if (w.key === "temp_c") {
+      metricText = fmt(latestState[w.key], 0);
     }
 
     return { title, metric: metricText, sub: "", valueColor };
@@ -1170,6 +1368,13 @@ async function refreshLoggingStatus() {
     if (data.path && logFileNameInput) {
       logFileNameInput.value = data.path;
     }
+    if (Array.isArray(data.available_log_fields) && data.available_log_fields.length) {
+      availableLogFields = data.available_log_fields.map((item) => String(item || "").trim()).filter(Boolean);
+    }
+    const desired = profileRuntimeConfig.log_fields && profileRuntimeConfig.log_fields.length
+      ? profileRuntimeConfig.log_fields
+      : data.log_fields;
+    renderLogFieldSelector(normalizeLogFields(desired));
   } catch {
     logStatus.textContent = "Logging: unavailable";
   }
@@ -1185,10 +1390,12 @@ async function startLoggingFromUi() {
   }
 
   try {
+    const selectedLogFields = collectSelectedLogFieldsFromUi();
+    profileRuntimeConfig = normalizeRuntimeConfig({ ...profileRuntimeConfig, log_fields: selectedLogFields });
     const response = await fetch("/api/logging/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ file_name: fileName })
+      body: JSON.stringify({ file_name: fileName, log_fields: selectedLogFields })
     });
 
     if (!response.ok) {
@@ -1198,6 +1405,9 @@ async function startLoggingFromUi() {
     }
 
     await refreshLoggingStatus();
+    if (showControls && profileSelect.value) {
+      scheduleProfileAutosave();
+    }
     showToast(`Logging started: ${fileName}`, "ok");
   } catch {
     showToast("Logging start failed: network error", "err");
@@ -1252,6 +1462,7 @@ function connectWs() {
     }
 
     renderConnectionDiagnostics(latestState);
+    renderMaxValuesPanel(latestState);
 
     trend.push(latestState);
     if (trend.length > 240) trend = trend.slice(-240);
@@ -1306,6 +1517,32 @@ document.getElementById("deleteProfile").addEventListener("click", deleteProfile
 document.getElementById("applyRuntime").addEventListener("click", applyRuntimeConfig);
 if (logStartBtn) logStartBtn.addEventListener("click", startLoggingFromUi);
 if (logStopBtn) logStopBtn.addEventListener("click", stopLoggingFromUi);
+if (logFieldsSelectAllBtn) {
+  logFieldsSelectAllBtn.addEventListener("click", () => {
+    setAllLogFieldCheckboxes(true);
+    if (showControls && profileSelect.value) {
+      scheduleProfileAutosave();
+    }
+  });
+}
+if (logFieldsClearAllBtn) {
+  logFieldsClearAllBtn.addEventListener("click", () => {
+    setAllLogFieldCheckboxes(false);
+    if (showControls && profileSelect.value) {
+      scheduleProfileAutosave();
+    }
+  });
+}
+if (maxValuesResetRamBtn) {
+  maxValuesResetRamBtn.addEventListener("click", () => {
+    resetMaxValues("ram").catch(() => {});
+  });
+}
+if (maxValuesResetPersistentBtn) {
+  maxValuesResetPersistentBtn.addEventListener("click", () => {
+    resetMaxValues("persistent").catch(() => {});
+  });
+}
 
 [polarFileInput, speedSourceInput, updateRateInput, orcTnFactorInput, dampingEnabledInput, dampingTauInput, gpsTimeSyncEnabledInput, gpsTimeSyncUseSudoInput, gpsTimeSyncMethodInput, gpsTimeSyncThresholdInput, gpsTimeSyncCooldownInput].forEach((el) => {
   if (!el) return;
@@ -1338,8 +1575,10 @@ renderPhoneRowSelectors();
 renderLayoutControls();
 renderDashboard();
 renderConnectionDiagnostics({});
+renderMaxValuesPanel({});
 loadPolarFiles().then(() => loadProfiles()).catch(() => {});
 refreshLoggingStatus().catch(() => {});
+refreshMaxValuesStatus().catch(() => {});
 connectWs();
 
 window.addEventListener("resize", () => {

@@ -101,6 +101,8 @@ class Nx2Values:
     #
 
     dep: Optional[float] = None
+    temp_c: Optional[float] = None
+    temp_raw: Optional[int] = None
 
     #
     # Diagnostik
@@ -120,6 +122,7 @@ class FdxMiniDecoder:
       00 02 02 -> BSP/STW
       21 04 25 -> SOG/COG
       07 03 04 -> DEPTH
+    08 01 09 -> TEMPERATURE
     
     """
 
@@ -181,6 +184,13 @@ class FdxMiniDecoder:
             self.values.raw_070304 = frame.hex(' ').upper()
             self.values.dep = u16le(body, 0) * self.depth_scale
 
+        elif header == b'\x08\x01\x09' and len(body) >= 2:
+            # 08 01 09 frames are 6 bytes total: hdr(3) + payload(1) + chk(1) + 0x81.
+            # In body[3:-1], only body[0] is temperature; body[1] is checksum.
+            temp_raw = int(body[0])
+            self.values.temp_raw = temp_raw
+            self.values.temp_c = float(temp_raw)
+
         elif header == b'\x20\x08\x28' and len(body) >= 9:
             # Observed payload shape:
             #   [lat_deg, lat_min_lo, lat_min_hi, lon_deg, lon_min_lo, lon_min_hi, flags0, flags1, chk]
@@ -205,16 +215,7 @@ class FdxMiniDecoder:
                 self.values.gps_time = f"{hh:02d}:{mm:02d}:{ss:02d}"
                 self.values.gps_time_timestamp = time.monotonic()
 
-        """
-        elif header == b'\x07\x03\x04' and len(body) >= 4:
-            self.values.raw_070304 = frame.hex(' ').upper()
-            # Known from the existing decoder as a DST200 group. Field layout
-            # needs final live calibration. These defaults are intentionally
-            # exposed via command-line options in live_polar.py.
-            self.values.dep = u16le(body, 0) * self.depth_scale
-            self.values.bsp_raw = body[2]
-            self.values.bsp = body[2] * self.bsp_scale + self.bsp_offset
-        """
+
         return self.values
 
 
@@ -233,6 +234,7 @@ class FrameAssembler:
         b'\x21\x04\x25': 9,   # SOG/COG
         b'\x00\x02\x02': 7,   # BSP/STW
         b'\x07\x03\x04': 8,   # DST200 depth/STW group, as in libfdx
+        b'\x08\x01\x09': 6,   # Temperature
         b'\x20\x08\x28': 13,  # GPS position
         b'\x24\x07\x23': 12,  # GPS time
     }

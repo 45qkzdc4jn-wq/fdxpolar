@@ -101,6 +101,37 @@ main {
   gap: 0.5rem;
 }
 
+.log-field-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.4rem;
+  margin: 0.35rem 0 0.7rem;
+}
+
+.log-field-item {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.45rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.35rem 0.5rem;
+  background: rgba(255, 255, 255, 0.6);
+  font-family: "IBM Plex Mono", monospace;
+  font-size: 0.82rem;
+}
+
+body.theme-night .log-field-item {
+  background: rgba(16, 28, 47, 0.72);
+}
+
+.log-field-item input[type="checkbox"] {
+  width: 1rem;
+  height: 1rem;
+  margin: 0;
+  padding: 0;
+}
+
 .diag-panel {
   font-family: "IBM Plex Mono", monospace;
   font-size: 0.86rem;

@@ -150,7 +150,7 @@
           "label": "Course Over Ground",
           "type": "metric",
           "unit": "deg",
-          "enabled": false,
+          "enabled": true,
           "value_color": ""
         },
         {
@@ -216,10 +216,34 @@
           "unit": "",
           "enabled": false,
           "value_color": ""
+        },
+        {
+          "key": "temp_c",
+          "label": "Temperature",
+          "type": "metric",
+          "unit": "C",
+          "enabled": true,
+          "value_color": ""
+        },
+        {
+          "key": "gwd_deg",
+          "label": "Ground Wind Direction",
+          "type": "metric",
+          "unit": "deg",
+          "enabled": true,
+          "value_color": ""
+        },
+        {
+          "key": "vmg_percent",
+          "label": "VMG %",
+          "type": "metric",
+          "unit": "%",
+          "enabled": true,
+          "value_color": ""
         }
       ],
       "created_at": "2026-08-21T18:43:34.579623+00:00",
-      "updated_at": "2026-09-07T19:42:41.370096+00:00",
+      "updated_at": "2026-09-21T19:01:14.620205+00:00",
       "phone_rows": [
         "tbs_kn",
         "polar_percent",
@@ -251,7 +275,33 @@
         "gps_time_sync_use_sudo": false,
         "gps_time_sync_method": "timedatectl",
         "gps_time_sync_threshold_s": 2.0,
-        "gps_time_sync_cooldown_s": 300.0
+        "gps_time_sync_cooldown_s": 300.0,
+        "log_fields": [
+          "updated_at",
+          "aws",
+          "aws_kn",
+          "awa",
+          "tws",
+          "tws_kn",
+          "twa",
+          "bsp",
+          "sog",
+          "selected_speed_kn",
+          "cog",
+          "dep",
+          "lat",
+          "lon",
+          "lat_raw",
+          "lon_raw",
+          "gps_time",
+          "mode",
+          "tbs_kn",
+          "polar_percent",
+          "actual_vmg_kn",
+          "target_twa_deg",
+          "target_speed_kn",
+          "target_vmg_kn"
+        ]
       },
       "appearance_config": {
         "theme_mode": "day"

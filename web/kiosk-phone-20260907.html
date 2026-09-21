@@ -196,8 +196,22 @@
           </label>
         </div>
 
+        <h2>Max Values</h2>
+        <p>Track max TWS (m/s), SOG, BSP, and actual VMG as RAM-only and persistent values.</p>
+        <div id="maxValuesPanel" class="diag-panel">Max values: unavailable</div>
+        <div class="row">
+          <button id="maxValuesResetRam" type="button">Reset RAM max</button>
+          <button id="maxValuesResetPersistent" type="button">Reset Persistent max</button>
+        </div>
+
         <h2>CSV Logging</h2>
         <p>Start/stop CSV logging and choose output file name.</p>
+        <p>Select which fields are written to CSV.</p>
+        <div class="row">
+          <button id="logFieldsSelectAll" type="button">Select all</button>
+          <button id="logFieldsClearAll" type="button">Clear all</button>
+        </div>
+        <div id="logFieldList" class="log-field-list"></div>
         <div class="row">
           <label>
             File name

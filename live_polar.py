@@ -162,19 +162,24 @@ def print_status(values, result, speed_source: str, frame_counts: dict, clear: b
     f'TWS: {fmt(values.tws, " m/s")} '
     f'({fmt(tws_kn, " kn")})    '
     f'TWA: {fmt_angle(values.twa)}')
+
+    gwd_deg = compute_gwd_deg(values)
     
     print(f'BSP: {fmt(values.bsp, " kn")}    SOG: {fmt(values.sog, " kn")}    COG: {fmt(values.cog, " deg")}')
-    print(f'DEP: {fmt(values.dep, " m")}')
+    print(f'DEP: {fmt(values.dep, " m")}    TEMP: {fmt(values.temp_c, " C", decimals=0)}    GWD: {fmt(gwd_deg, " deg", decimals=0)}')
 
     print('')
     if result is None:
         print('Waiting for TWS, TWA and selected boat speed...')
     else:
         pct = '-' if result.polar_percent is None else f'{result.polar_percent:5.1f} %'
+        vmg_pct = compute_vmg_percent(result)
+        vmg_pct_text = '-' if vmg_pct is None else f'{vmg_pct:5.1f} %'
         print(f'Polar mode:       {result.mode}')
         print(f'Speed source:     {speed_source.upper()}')
         print(f'TBS:              {result.tbs_kn:5.2f} kn')
         print(f'Polar %:          {pct}')
+        print(f'VMG %:            {vmg_pct_text}')
         print(f'Actual VMG:       {result.actual_vmg_kn:5.2f} kn')
         print(f'Target TWA:       {result.target_twa_deg:5.1f} deg')
         print(f'Target speed:     {result.target_speed_kn:5.2f} kn')
@@ -184,6 +189,24 @@ def print_status(values, result, speed_source: str, frame_counts: dict, clear: b
         top = sorted(frame_counts.items(), key=lambda kv: kv[1], reverse=True)[:8]
         print('Frames:', '  '.join(f'{k}:{v}' for k, v in top))
     sys.stdout.flush()
+
+
+def compute_gwd_deg(values) -> Optional[float]:
+    if values.sog is None or values.sog <= 1.0:
+        return None
+    if values.cog is None or values.twa is None:
+        return None
+    return (values.cog + values.twa) % 360.0
+
+
+def compute_vmg_percent(result) -> Optional[float]:
+    if result is None:
+        return None
+    if result.target_vmg_kn is None or result.target_vmg_kn <= 0:
+        return None
+    if result.actual_vmg_kn is None:
+        return None
+    return result.actual_vmg_kn / result.target_vmg_kn * 100.0
 
 
 def main():
@@ -258,6 +281,8 @@ def main():
                         record["target_twa"] = result.target_twa_deg
                         record["target_speed"] = result.target_speed_kn
                         record["target_vmg"] = result.target_vmg_kn
+                        record["vmg_percent"] = compute_vmg_percent(result)
+                    record["gwd_deg"] = compute_gwd_deg(values)
                     logger.log(record)
                     
                 except Exception as exc:

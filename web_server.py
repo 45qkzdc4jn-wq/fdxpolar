@@ -103,6 +103,44 @@ class PolarLiveService:
         "target_vmg_kn": 0.0,
     }
 
+    MAX_VALUE_KEYS = (
+        "tws",
+        "sog",
+        "bsp",
+        "actual_vmg_kn",
+    )
+
+    LOG_SELECTABLE_FIELDS = (
+        "updated_at",
+        "aws",
+        "aws_kn",
+        "awa",
+        "tws",
+        "tws_kn",
+        "twa",
+        "bsp",
+        "sog",
+        "selected_speed_kn",
+        "cog",
+        "gwd_deg",
+        "dep",
+        "temp_c",
+        "lat",
+        "lon",
+        "lat_raw",
+        "lon_raw",
+        "gps_time",
+        "mode",
+        "tbs_kn",
+        "polar_percent",
+        "vmg_percent",
+        "actual_vmg_kn",
+        "target_twa_deg",
+        "target_speed_kn",
+        "target_vmg_kn",
+    )
+    DEFAULT_LOG_FIELDS = LOG_SELECTABLE_FIELDS
+
     @classmethod
     def normalize_damping_factors(cls, raw: Any) -> Dict[str, float]:
         source = raw if isinstance(raw, dict) else {}
@@ -114,6 +152,23 @@ class PolarLiveService:
                 value = float(default)
             out[key] = max(0.0, min(8.0, value))
         return out
+
+    @classmethod
+    def normalize_log_fields(cls, raw: Any) -> List[str]:
+        allowed = set(cls.LOG_SELECTABLE_FIELDS)
+        source = raw if isinstance(raw, list) else list(cls.DEFAULT_LOG_FIELDS)
+
+        normalized: List[str] = []
+        seen: set[str] = set()
+        for item in source:
+            key = str(item).strip()
+            if key in allowed and key not in seen:
+                normalized.append(key)
+                seen.add(key)
+
+        if not normalized:
+            return list(cls.DEFAULT_LOG_FIELDS)
+        return normalized
 
     def __init__(
         self,
@@ -146,6 +201,8 @@ class PolarLiveService:
         gps_time_sync_cooldown_s: float,
         csv_log_path: Optional[str],
         log_rate: float,
+        log_fields: Optional[List[str]] = None,
+        max_values_path: str = "defaults/max_values.json",
     ):
         self.polar_dir = Path(polar_dir).resolve()
         self.polar_dir.mkdir(parents=True, exist_ok=True)
@@ -180,6 +237,20 @@ class PolarLiveService:
         self.gps_time_sync_threshold_s = max(float(gps_time_sync_threshold_s), 0.5)
         self.gps_time_sync_cooldown_s = max(float(gps_time_sync_cooldown_s), 5.0)
         self.log_rate = float(log_rate)
+        self.log_fields = self.normalize_log_fields(log_fields)
+        candidate_max_path = Path(max_values_path).expanduser().resolve()
+        if candidate_max_path.exists() and candidate_max_path.is_dir():
+            candidate_max_path = candidate_max_path / "max_values.json"
+
+        parent_dir = candidate_max_path.parent
+        if parent_dir.exists() and not parent_dir.is_dir():
+            candidate_max_path = (Path.cwd() / "max_values.json").resolve()
+            parent_dir = candidate_max_path.parent
+
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        self.max_values_path = candidate_max_path
+        self._max_values_ram = self._empty_max_values()
+        self._max_values_persistent = self._load_persistent_max_values()
 
         self.decoder = FdxMiniDecoder(bsp_scale=bsp_scale, bsp_offset=bsp_offset, depth_scale=depth_scale)
         self.assembler = FrameAssembler()
@@ -233,8 +304,110 @@ class PolarLiveService:
             "gps_time_sync_last_offset_s": self._gps_sync_last_offset_s,
             "serial_health": self._serial_health,
             "seconds_since_valid_frame": self._seconds_since_valid_frame,
+            "log_fields": list(self.log_fields),
+            "max_values_ram": dict(self._max_values_ram),
+            "max_values_persistent": dict(self._max_values_persistent),
             "frames_seen": {},
         }
+
+    @classmethod
+    def _empty_max_values(cls) -> Dict[str, Optional[float]]:
+        return {key: None for key in cls.MAX_VALUE_KEYS}
+
+    @classmethod
+    def _normalize_max_values(cls, raw: Any) -> Dict[str, Optional[float]]:
+        source = raw if isinstance(raw, dict) else {}
+        out = cls._empty_max_values()
+        for key in cls.MAX_VALUE_KEYS:
+            value = source.get(key)
+            if value is None:
+                continue
+            try:
+                out[key] = float(value)
+            except (TypeError, ValueError):
+                out[key] = None
+        return out
+
+    def _load_persistent_max_values(self) -> Dict[str, Optional[float]]:
+        try:
+            raw = json.loads(self.max_values_path.read_text(encoding="utf-8"))
+        except Exception:
+            return self._empty_max_values()
+
+        if isinstance(raw, dict) and isinstance(raw.get("values"), dict):
+            return self._normalize_max_values(raw.get("values"))
+        return self._normalize_max_values(raw)
+
+    def _save_persistent_max_values(self, values: Dict[str, Optional[float]]):
+        payload = {
+            "values": values,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp_path = self.max_values_path.with_suffix(self.max_values_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp_path.replace(self.max_values_path)
+
+    def _current_max_sources(self, result) -> Dict[str, Optional[float]]:
+        values = self.decoder.values
+        return {
+            "tws": None if values.tws is None else float(values.tws),
+            "sog": None if values.sog is None else float(values.sog),
+            "bsp": None if values.bsp is None else float(values.bsp),
+            "actual_vmg_kn": None if result is None or result.actual_vmg_kn is None else float(result.actual_vmg_kn),
+        }
+
+    def _update_max_values(self, result):
+        current = self._current_max_sources(result)
+        changed_persistent = False
+        persistent_snapshot: Optional[Dict[str, Optional[float]]] = None
+
+        with self._lock:
+            for key, value in current.items():
+                if value is None:
+                    continue
+                prev_ram = self._max_values_ram.get(key)
+                if prev_ram is None or value > prev_ram:
+                    self._max_values_ram[key] = value
+
+                prev_persistent = self._max_values_persistent.get(key)
+                if prev_persistent is None or value > prev_persistent:
+                    self._max_values_persistent[key] = value
+                    changed_persistent = True
+
+            self._state["max_values_ram"] = dict(self._max_values_ram)
+            self._state["max_values_persistent"] = dict(self._max_values_persistent)
+
+            if changed_persistent:
+                persistent_snapshot = dict(self._max_values_persistent)
+
+        if changed_persistent and persistent_snapshot is not None:
+            try:
+                self._save_persistent_max_values(persistent_snapshot)
+            except Exception:
+                # Keep in-memory tracking running even if file persistence fails.
+                pass
+
+    def get_max_values_state(self) -> Dict[str, Dict[str, Optional[float]]]:
+        with self._lock:
+            return {
+                "ram": dict(self._max_values_ram),
+                "persistent": dict(self._max_values_persistent),
+            }
+
+    def reset_max_values_ram(self):
+        with self._lock:
+            self._max_values_ram = self._empty_max_values()
+            self._state["max_values_ram"] = dict(self._max_values_ram)
+
+    def reset_max_values_persistent(self):
+        snapshot = self._empty_max_values()
+        with self._lock:
+            self._max_values_persistent = dict(snapshot)
+            self._state["max_values_persistent"] = dict(self._max_values_persistent)
+        try:
+            self._save_persistent_max_values(snapshot)
+        except Exception:
+            pass
 
     @staticmethod
     def _parse_gps_time_to_utc(gps_time: str, now_utc: datetime) -> Optional[datetime]:
@@ -459,6 +632,7 @@ class PolarLiveService:
         payload["aws_kn"] = values.aws * MS_TO_KNOTS if values.aws is not None else None
         payload["tws_kn"] = values.tws * MS_TO_KNOTS if values.tws is not None else None
         payload["selected_speed_kn"] = values.bsp if self.speed_source == "bsp" else values.sog
+        payload["gwd_deg"] = self._compute_gwd_deg(values)
         payload["updated_at"] = datetime.now(timezone.utc).isoformat()
         payload["polar_file"] = self.polar_file
         payload["speed_source"] = self.speed_source
@@ -479,6 +653,9 @@ class PolarLiveService:
         payload["gps_time_sync_last_offset_s"] = self._gps_sync_last_offset_s
         payload["serial_health"] = self._serial_health
         payload["seconds_since_valid_frame"] = self._seconds_since_valid_frame
+        payload["log_fields"] = list(self.log_fields)
+        payload["max_values_ram"] = dict(self._max_values_ram)
+        payload["max_values_persistent"] = dict(self._max_values_persistent)
         payload["frames_seen"] = dict(self.decoder.frames_seen)
 
         # Optional polar fields are always present to simplify client rendering.
@@ -487,6 +664,7 @@ class PolarLiveService:
                 "mode": None,
                 "tbs_kn": None,
                 "polar_percent": None,
+                "vmg_percent": None,
                 "actual_vmg_kn": None,
                 "target_twa_deg": None,
                 "target_speed_kn": None,
@@ -500,6 +678,7 @@ class PolarLiveService:
                     "mode": result.mode,
                     "tbs_kn": result.tbs_kn,
                     "polar_percent": result.polar_percent,
+                    "vmg_percent": self._compute_vmg_percent(result),
                     "actual_vmg_kn": result.actual_vmg_kn,
                     "target_twa_deg": result.target_twa_deg,
                     "target_speed_kn": result.target_speed_kn,
@@ -507,6 +686,29 @@ class PolarLiveService:
                 }
             )
         return payload
+
+    def _compute_gwd_deg(self, values) -> Optional[float]:
+        if not self.sog_is_valid():
+            return None
+        if values.sog is None or values.sog <= 1.0:
+            return None
+        if values.cog is None or values.twa is None:
+            return None
+        return (values.cog + values.twa) % 360.0
+
+    @staticmethod
+    def _compute_vmg_percent(result) -> Optional[float]:
+        if result is None:
+            return None
+        if result.target_vmg_kn is None or result.target_vmg_kn <= 0:
+            return None
+        if result.actual_vmg_kn is None:
+            return None
+        return result.actual_vmg_kn / result.target_vmg_kn * 100.0
+
+    def _snapshot_for_log(self, result) -> Dict[str, Any]:
+        payload = self._snapshot(result)
+        return {key: payload.get(key) for key in self.log_fields}
     
     def sog_is_valid(self):
         ts = self.decoder.values.sog_timestamp
@@ -686,6 +888,7 @@ class PolarLiveService:
                 self._maybe_sync_system_time_from_gps()
 
                 result = self._calculate_polar_result()
+                self._update_max_values(result)
 
                 with self._lock:
                     logger = self.csv_logger
@@ -702,7 +905,7 @@ class PolarLiveService:
                         # Keep write + cycle reset atomic with runtime start/stop logging controls.
                         with self._lock:
                             if self.csv_logger is logger:
-                                logger.write(self._snapshot(result))
+                                logger.write(self._snapshot_for_log(result))
                                 if log_period is None:
                                     self._cycle_seen_headers.clear()
                                 else:
@@ -783,6 +986,7 @@ class PolarLiveService:
         gps_time_sync_method: Optional[str],
         gps_time_sync_threshold_s: Optional[float],
         gps_time_sync_cooldown_s: Optional[float],
+        log_fields: Optional[List[str]],
     ):
         with self._lock:
             if polar_file is not None and str(polar_file).strip() != "":
@@ -826,6 +1030,8 @@ class PolarLiveService:
                 self.gps_time_sync_threshold_s = max(float(gps_time_sync_threshold_s), 0.5)
             if gps_time_sync_cooldown_s is not None:
                 self.gps_time_sync_cooldown_s = max(float(gps_time_sync_cooldown_s), 5.0)
+            if log_fields is not None:
+                self.log_fields = self.normalize_log_fields(log_fields)
 
             self._state["polar_file"] = self.polar_file
             self._state["speed_source"] = self.speed_source
@@ -834,6 +1040,7 @@ class PolarLiveService:
             self._state["damping_enabled"] = self.damping_enabled
             self._state["damping_tau_s"] = self.damping_tau_s
             self._state["damping_factors"] = dict(self.damping_factors)
+            self._state["log_fields"] = list(self.log_fields)
             self._publish_gps_sync_state()
 
     def get_logging_state(self) -> Dict[str, Any]:
@@ -843,17 +1050,23 @@ class PolarLiveService:
                 "path": str(self.csv_logger.path) if self.csv_logger is not None else None,
                 "log_rate": self.log_rate,
                 "mode": "cycle" if self.log_rate <= 0 else "fixed-rate",
+                "log_fields": list(self.log_fields),
+                "available_log_fields": list(self.LOG_SELECTABLE_FIELDS),
             }
 
-    def start_logging(self, file_name: str):
+    def start_logging(self, file_name: str, log_fields: Optional[List[str]] = None):
         if not file_name or not str(file_name).strip():
             raise ValueError("file_name is required")
 
+        selected_fields = self.normalize_log_fields(log_fields) if log_fields is not None else None
         new_logger = CsvStateLogger(str(file_name).strip())
         old_logger = None
         with self._lock:
             old_logger = self.csv_logger
             self.csv_logger = new_logger
+            if selected_fields is not None:
+                self.log_fields = selected_fields
+            self._state["log_fields"] = list(self.log_fields)
             self._cycle_seen_headers.clear()
 
         if old_logger is not None:
@@ -890,6 +1103,7 @@ class ProfileStore:
         "gps_time_sync_method": "date",
         "gps_time_sync_threshold_s": 2.0,
         "gps_time_sync_cooldown_s": 300.0,
+        "log_fields": list(PolarLiveService.DEFAULT_LOG_FIELDS),
     }
     DEFAULT_APPEARANCE_CONFIG = {
         "theme_mode": "day",
@@ -919,6 +1133,7 @@ class ProfileStore:
             "gps_time_sync_method": gps_time_sync_method,
             "gps_time_sync_threshold_s": max(float(source.get("gps_time_sync_threshold_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_threshold_s"])), 0.5),
             "gps_time_sync_cooldown_s": max(float(source.get("gps_time_sync_cooldown_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_cooldown_s"])), 5.0),
+            "log_fields": PolarLiveService.normalize_log_fields(source.get("log_fields", ProfileStore.DEFAULT_RUNTIME_CONFIG["log_fields"])),
         }
 
     @staticmethod
@@ -1165,6 +1380,7 @@ def create_app(args):
         gps_time_sync_cooldown_s=args.gps_time_sync_cooldown_s,
         csv_log_path=args.csv_log,
         log_rate=args.log_rate,
+        max_values_path=args.max_values_file,
     )
 
     web_dir = Path(args.web_dir).resolve()
@@ -1205,6 +1421,7 @@ def create_app(args):
                 runtime.get("gps_time_sync_method"),
                 runtime.get("gps_time_sync_threshold_s"),
                 runtime.get("gps_time_sync_cooldown_s"),
+                runtime.get("log_fields"),
             )
         except ValueError:
             # Fall back to the CLI-selected polar while still applying non-polar runtime values.
@@ -1221,6 +1438,7 @@ def create_app(args):
                 runtime.get("gps_time_sync_method"),
                 runtime.get("gps_time_sync_threshold_s"),
                 runtime.get("gps_time_sync_cooldown_s"),
+                runtime.get("log_fields"),
             )
     
     @asynccontextmanager
@@ -1347,6 +1565,7 @@ def create_app(args):
                 payload.get("gps_time_sync_method"),
                 payload.get("gps_time_sync_threshold_s"),
                 payload.get("gps_time_sync_cooldown_s"),
+                payload.get("log_fields"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1360,12 +1579,26 @@ def create_app(args):
     async def logging_state():
         return service.get_logging_state()
 
+    @app.get("/api/max-values")
+    async def max_values_state():
+        return service.get_max_values_state()
+
+    @app.post("/api/max-values/reset-ram")
+    async def reset_max_values_ram():
+        service.reset_max_values_ram()
+        return {"ok": True, "max_values": service.get_max_values_state()}
+
+    @app.post("/api/max-values/reset-persistent")
+    async def reset_max_values_persistent():
+        service.reset_max_values_persistent()
+        return {"ok": True, "max_values": service.get_max_values_state()}
+
     @app.post("/api/logging/start")
     async def logging_start(payload: Dict[str, Any]):
         file_name = str(payload.get("file_name", "")).strip()
         if not file_name:
             raise HTTPException(status_code=400, detail="file_name is required")
-        service.start_logging(file_name)
+        service.start_logging(file_name, payload.get("log_fields"))
         return {"ok": True, "logging": service.get_logging_state()}
 
     @app.post("/api/logging/stop")
@@ -1472,6 +1705,7 @@ def parse_args():
     ap.add_argument("--http-port", type=int, default=8000, help="HTTP port")
     ap.add_argument("--web-dir", default="web", help="Directory with static frontend files")
     ap.add_argument("--profile-store", default="profiles.json", help="Path to profile JSON store")
+    ap.add_argument("--max-values-file", default="defaults/max_values.json", help="Path to persistent max-values JSON file")
     return ap.parse_args()
 
 
