@@ -240,10 +240,26 @@
           "unit": "%",
           "enabled": true,
           "value_color": ""
+        },
+        {
+          "key": "total_distance_nm",
+          "label": "Total Distance",
+          "type": "metric",
+          "unit": "nm",
+          "enabled": true,
+          "value_color": ""
+        },
+        {
+          "key": "total_distance_raw",
+          "label": "Total Distance Raw",
+          "type": "metric",
+          "unit": "1/100 nm",
+          "enabled": false,
+          "value_color": ""
         }
       ],
       "created_at": "2026-08-21T18:43:34.579623+00:00",
-      "updated_at": "2026-09-21T19:01:14.620205+00:00",
+      "updated_at": "2026-09-28T20:21:05.367559+00:00",
       "phone_rows": [
         "tbs_kn",
         "polar_percent",
@@ -257,7 +273,7 @@
         "box_height": 120
       },
       "runtime_config": {
-        "polar_file": "joint.orc",
+        "polar_file": "polar.csv",
         "speed_source": "sog",
         "update_rate": 2.0,
         "orc_tn_factor": 1.0,
@@ -276,6 +292,7 @@
         "gps_time_sync_method": "timedatectl",
         "gps_time_sync_threshold_s": 2.0,
         "gps_time_sync_cooldown_s": 300.0,
+        "auto_logging_enabled": true,
         "log_fields": [
           "updated_at",
           "aws",

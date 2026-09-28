@@ -165,7 +165,11 @@ def print_status(values, result, speed_source: str, frame_counts: dict, clear: b
 
     gwd_deg = compute_gwd_deg(values)
     
-    print(f'BSP: {fmt(values.bsp, " kn")}    SOG: {fmt(values.sog, " kn")}    COG: {fmt(values.cog, " deg")}')
+    print(
+    f'BSP: {fmt(values.bsp, " kn")}    '
+    f'SOG: {fmt(values.sog, " kn")}    '
+    f'COG: {fmt(values.cog, " deg")}    '
+    f'DST: {fmt(values.total_distance_nm, " nm", width=9)}')
     print(f'DEP: {fmt(values.dep, " m")}    TEMP: {fmt(values.temp_c, " C", decimals=0)}    GWD: {fmt(gwd_deg, " deg", decimals=0)}')
 
     print('')

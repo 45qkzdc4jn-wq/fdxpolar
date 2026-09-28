@@ -71,6 +71,8 @@ class Nx2Values:
     bsp_raw: Optional[int] = None
 
     sog: Optional[float] = None
+    total_distance_nm: Optional[float] = None
+    total_distance_raw: Optional[int] = None
 
     #
     # Kurs
@@ -180,6 +182,13 @@ class FdxMiniDecoder:
             self.values.bsp_raw = bsp_raw
             self.values.bsp = bsp_raw / 100.0
 
+        elif header == b'\x04\x03\x07' and len(body) >= 4:
+            # Total distance log (1/100 nautical mile), 24-bit little-endian.
+            # Full frame shape: hdr(3) + payload(3) + checksum(1) + 0x81.
+            distance_raw = body[0] | (body[1] << 8) | (body[2] << 16)
+            self.values.total_distance_raw = distance_raw
+            self.values.total_distance_nm = distance_raw / 100.0
+
         elif header == b'\x07\x03\x04' and len(body) >= 4:
             self.values.raw_070304 = frame.hex(' ').upper()
             self.values.dep = u16le(body, 0) * self.depth_scale
@@ -233,6 +242,7 @@ class FrameAssembler:
         b'\x12\x04\x16': 9,   # TWS/TWA
         b'\x21\x04\x25': 9,   # SOG/COG
         b'\x00\x02\x02': 7,   # BSP/STW
+        b'\x04\x03\x07': 8,   # Total distance (1/100 nm)
         b'\x07\x03\x04': 8,   # DST200 depth/STW group, as in libfdx
         b'\x08\x01\x09': 6,   # Temperature
         b'\x20\x08\x28': 13,  # GPS position

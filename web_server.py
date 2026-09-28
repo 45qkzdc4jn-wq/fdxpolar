@@ -81,6 +81,8 @@ class PT2Filter:
 class PolarLiveService:
 
     GPS_TIMEOUT_S = 3.0
+    AUTO_LOG_FILTER_S = 5.0
+    AUTO_LOG_STOP_IDLE_S = 10.0 * 60.0
 
     BASE_CYCLE_HEADERS = {
         b"\x01\x04\x05",  # AWS/AWA
@@ -120,6 +122,8 @@ class PolarLiveService:
         "twa",
         "bsp",
         "sog",
+        "total_distance_nm",
+        "total_distance_raw",
         "selected_speed_kn",
         "cog",
         "gwd_deg",
@@ -202,6 +206,7 @@ class PolarLiveService:
         csv_log_path: Optional[str],
         log_rate: float,
         log_fields: Optional[List[str]] = None,
+        auto_logging_enabled: bool = False,
         max_values_path: str = "defaults/max_values.json",
     ):
         self.polar_dir = Path(polar_dir).resolve()
@@ -238,6 +243,7 @@ class PolarLiveService:
         self.gps_time_sync_cooldown_s = max(float(gps_time_sync_cooldown_s), 5.0)
         self.log_rate = float(log_rate)
         self.log_fields = self.normalize_log_fields(log_fields)
+        self.auto_logging_enabled = bool(auto_logging_enabled)
         candidate_max_path = Path(max_values_path).expanduser().resolve()
         if candidate_max_path.exists() and candidate_max_path.is_dir():
             candidate_max_path = candidate_max_path / "max_values.json"
@@ -280,6 +286,11 @@ class PolarLiveService:
         self._gps_sync_last_status = "disabled" if not self.gps_time_sync_enabled else "idle"
         self._gps_sync_last_error: Optional[str] = None
         self._gps_sync_last_offset_s: Optional[float] = None
+        self._auto_motion_state = False
+        self._auto_motion_state_since = time.monotonic()
+        self._auto_motion_candidate_state: Optional[bool] = None
+        self._auto_motion_candidate_since: Optional[float] = None
+        self._auto_logging_active_session = False
 
         self._seq = 0
         self._state: Dict[str, Any] = {
@@ -302,6 +313,8 @@ class PolarLiveService:
             "gps_time_sync_last_status": self._gps_sync_last_status,
             "gps_time_sync_last_error": self._gps_sync_last_error,
             "gps_time_sync_last_offset_s": self._gps_sync_last_offset_s,
+            "auto_logging_enabled": self.auto_logging_enabled,
+            "auto_logging_active_session": self._auto_logging_active_session,
             "serial_health": self._serial_health,
             "seconds_since_valid_frame": self._seconds_since_valid_frame,
             "log_fields": list(self.log_fields),
@@ -651,6 +664,8 @@ class PolarLiveService:
         payload["gps_time_sync_last_status"] = self._gps_sync_last_status
         payload["gps_time_sync_last_error"] = self._gps_sync_last_error
         payload["gps_time_sync_last_offset_s"] = self._gps_sync_last_offset_s
+        payload["auto_logging_enabled"] = self.auto_logging_enabled
+        payload["auto_logging_active_session"] = self._auto_logging_active_session
         payload["serial_health"] = self._serial_health
         payload["seconds_since_valid_frame"] = self._seconds_since_valid_frame
         payload["log_fields"] = list(self.log_fields)
@@ -709,6 +724,78 @@ class PolarLiveService:
     def _snapshot_for_log(self, result) -> Dict[str, Any]:
         payload = self._snapshot(result)
         return {key: payload.get(key) for key in self.log_fields}
+
+    @staticmethod
+    def _is_positive_speed(value: Any) -> bool:
+        try:
+            return float(value) > 0.0
+        except (TypeError, ValueError):
+            return False
+
+    def _build_auto_log_file_name(self) -> str:
+        logs_dir = (Path.cwd() / "logs").resolve()
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        candidate = logs_dir / f"auto_{stamp}.csv"
+        suffix = 1
+        while candidate.exists():
+            candidate = logs_dir / f"auto_{stamp}_{suffix:02d}.csv"
+            suffix += 1
+        return str(candidate)
+
+    def _process_auto_logging(self, now_mono: float):
+        action_start = False
+        action_stop = False
+        auto_file_name: Optional[str] = None
+
+        with self._lock:
+            if not self.auto_logging_enabled:
+                self._auto_motion_candidate_state = None
+                self._auto_motion_candidate_since = None
+                self._auto_logging_active_session = False
+                self._state["auto_logging_enabled"] = self.auto_logging_enabled
+                self._state["auto_logging_active_session"] = self._auto_logging_active_session
+                return
+
+            moving_raw = self._is_positive_speed(self.decoder.values.bsp) or self._is_positive_speed(self.decoder.values.sog)
+
+            if moving_raw == self._auto_motion_state:
+                self._auto_motion_candidate_state = None
+                self._auto_motion_candidate_since = None
+            else:
+                if self._auto_motion_candidate_state != moving_raw:
+                    self._auto_motion_candidate_state = moving_raw
+                    self._auto_motion_candidate_since = now_mono
+                elif (
+                    self._auto_motion_candidate_since is not None
+                    and (now_mono - self._auto_motion_candidate_since) >= self.AUTO_LOG_FILTER_S
+                ):
+                    self._auto_motion_state = moving_raw
+                    self._auto_motion_state_since = now_mono
+                    self._auto_motion_candidate_state = None
+                    self._auto_motion_candidate_since = None
+
+            logger_active = self.csv_logger is not None
+            auto_session = self._auto_logging_active_session
+
+            if self._auto_motion_state and not logger_active:
+                action_start = True
+                auto_file_name = self._build_auto_log_file_name()
+            elif (
+                (not self._auto_motion_state)
+                and logger_active
+                and auto_session
+                and (now_mono - self._auto_motion_state_since) >= self.AUTO_LOG_STOP_IDLE_S
+            ):
+                action_stop = True
+
+            self._state["auto_logging_enabled"] = self.auto_logging_enabled
+            self._state["auto_logging_active_session"] = self._auto_logging_active_session
+
+        if action_start and auto_file_name is not None:
+            self.start_logging(auto_file_name, auto_started=True)
+        elif action_stop:
+            self.stop_logging(auto_request=True)
     
     def sog_is_valid(self):
         ts = self.decoder.values.sog_timestamp
@@ -886,6 +973,7 @@ class PolarLiveService:
 
                 self._set_serial_health(now_mono, saw_frame=True)
                 self._maybe_sync_system_time_from_gps()
+                self._process_auto_logging(now_mono)
 
                 result = self._calculate_polar_result()
                 self._update_max_values(result)
@@ -987,6 +1075,7 @@ class PolarLiveService:
         gps_time_sync_threshold_s: Optional[float],
         gps_time_sync_cooldown_s: Optional[float],
         log_fields: Optional[List[str]],
+        auto_logging_enabled: Optional[bool],
     ):
         with self._lock:
             if polar_file is not None and str(polar_file).strip() != "":
@@ -1032,6 +1121,12 @@ class PolarLiveService:
                 self.gps_time_sync_cooldown_s = max(float(gps_time_sync_cooldown_s), 5.0)
             if log_fields is not None:
                 self.log_fields = self.normalize_log_fields(log_fields)
+            if auto_logging_enabled is not None:
+                self.auto_logging_enabled = bool(auto_logging_enabled)
+                if not self.auto_logging_enabled:
+                    self._auto_motion_candidate_state = None
+                    self._auto_motion_candidate_since = None
+                    self._auto_logging_active_session = False
 
             self._state["polar_file"] = self.polar_file
             self._state["speed_source"] = self.speed_source
@@ -1041,6 +1136,8 @@ class PolarLiveService:
             self._state["damping_tau_s"] = self.damping_tau_s
             self._state["damping_factors"] = dict(self.damping_factors)
             self._state["log_fields"] = list(self.log_fields)
+            self._state["auto_logging_enabled"] = self.auto_logging_enabled
+            self._state["auto_logging_active_session"] = self._auto_logging_active_session
             self._publish_gps_sync_state()
 
     def get_logging_state(self) -> Dict[str, Any]:
@@ -1052,9 +1149,11 @@ class PolarLiveService:
                 "mode": "cycle" if self.log_rate <= 0 else "fixed-rate",
                 "log_fields": list(self.log_fields),
                 "available_log_fields": list(self.LOG_SELECTABLE_FIELDS),
+                "auto_logging_enabled": self.auto_logging_enabled,
+                "auto_logging_active_session": self._auto_logging_active_session,
             }
 
-    def start_logging(self, file_name: str, log_fields: Optional[List[str]] = None):
+    def start_logging(self, file_name: str, log_fields: Optional[List[str]] = None, auto_started: bool = False):
         if not file_name or not str(file_name).strip():
             raise ValueError("file_name is required")
 
@@ -1066,17 +1165,23 @@ class PolarLiveService:
             self.csv_logger = new_logger
             if selected_fields is not None:
                 self.log_fields = selected_fields
+            self._auto_logging_active_session = bool(auto_started)
             self._state["log_fields"] = list(self.log_fields)
+            self._state["auto_logging_active_session"] = self._auto_logging_active_session
             self._cycle_seen_headers.clear()
 
         if old_logger is not None:
             old_logger.close()
 
-    def stop_logging(self):
+    def stop_logging(self, auto_request: bool = False):
         old_logger = None
         with self._lock:
+            if auto_request and not self._auto_logging_active_session:
+                return
             old_logger = self.csv_logger
             self.csv_logger = None
+            self._auto_logging_active_session = False
+            self._state["auto_logging_active_session"] = self._auto_logging_active_session
             self._cycle_seen_headers.clear()
 
         if old_logger is not None:
@@ -1103,6 +1208,7 @@ class ProfileStore:
         "gps_time_sync_method": "date",
         "gps_time_sync_threshold_s": 2.0,
         "gps_time_sync_cooldown_s": 300.0,
+        "auto_logging_enabled": False,
         "log_fields": list(PolarLiveService.DEFAULT_LOG_FIELDS),
     }
     DEFAULT_APPEARANCE_CONFIG = {
@@ -1133,6 +1239,7 @@ class ProfileStore:
             "gps_time_sync_method": gps_time_sync_method,
             "gps_time_sync_threshold_s": max(float(source.get("gps_time_sync_threshold_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_threshold_s"])), 0.5),
             "gps_time_sync_cooldown_s": max(float(source.get("gps_time_sync_cooldown_s", ProfileStore.DEFAULT_RUNTIME_CONFIG["gps_time_sync_cooldown_s"])), 5.0),
+            "auto_logging_enabled": bool(source.get("auto_logging_enabled", ProfileStore.DEFAULT_RUNTIME_CONFIG["auto_logging_enabled"])),
             "log_fields": PolarLiveService.normalize_log_fields(source.get("log_fields", ProfileStore.DEFAULT_RUNTIME_CONFIG["log_fields"])),
         }
 
@@ -1422,6 +1529,7 @@ def create_app(args):
                 runtime.get("gps_time_sync_threshold_s"),
                 runtime.get("gps_time_sync_cooldown_s"),
                 runtime.get("log_fields"),
+                runtime.get("auto_logging_enabled"),
             )
         except ValueError:
             # Fall back to the CLI-selected polar while still applying non-polar runtime values.
@@ -1439,6 +1547,7 @@ def create_app(args):
                 runtime.get("gps_time_sync_threshold_s"),
                 runtime.get("gps_time_sync_cooldown_s"),
                 runtime.get("log_fields"),
+                runtime.get("auto_logging_enabled"),
             )
     
     @asynccontextmanager
@@ -1566,6 +1675,7 @@ def create_app(args):
                 payload.get("gps_time_sync_threshold_s"),
                 payload.get("gps_time_sync_cooldown_s"),
                 payload.get("log_fields"),
+                payload.get("auto_logging_enabled"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
